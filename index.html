@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<script>
+/* 进度接管：在取 payload.bin 之前就先给用户真实反馈，避免长时间 0% */
+(function () {
+  var t0 = performance.now();
+  window.__TM_PROGRESS = function (pct, text) {
+    var bar = document.querySelector('#fill'), p = document.getElementById('pct'), ph = document.getElementById('phase');
+    if (bar) bar.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + '%';
+    if (p) p.textContent = Math.round(pct) + '%';
+    if (ph && text) ph.textContent = text;
+    var m = document.getElementById('meter'); if (m) m.setAttribute('aria-valuenow', String(Math.round(pct)));
+  };
+  window.__TM_PROGRESS(2, '正在连接');
+  var iv = setInterval(function () {
+    try {
+      var el = document.getElementById('phase');
+      if (!el) return;
+      var sec = Math.round((performance.now() - t0) / 1000);
+      var cur = document.getElementById('fill');
+      var w = cur ? (parseFloat(cur.style.width) || 0) : 0;
+      if (w < 3) window.__TM_PROGRESS(Math.min(2 + sec * 1.2, 60), '正在连接（' + sec + ' 秒）');
+    } catch (e) {}
+  }, 1000);
+  window.addEventListener('error', function (e) {
+    try {
+      var d = document.getElementById('err');
+      if (d) { d.style.display = 'block'; d.textContent = '页面脚本出错：' + (e.message || '') + ' @' + (e.filename || '').split('/').pop() + ':' + (e.lineno || 0); }
+    } catch (x) {}
+  }, true);
+})();
+</script>
+
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<script>
+/* 横屏判定以实际宽高为准，平板 4:3 横屏不会被误判成竖屏 */
+(function () {
+  function fixOrient() {
+    try { document.documentElement.classList.toggle('is-portrait', window.innerHeight > window.innerWidth); } catch (e) {}
+  }
+  fixOrient();
+  window.addEventListener('resize', fixOrient);
+  window.addEventListener('orientationchange', function () { setTimeout(fixOrient, 120); });
+})();
+</script>
+<meta name="theme-color" content="#211d18">
+<title>MC</title>
+<style>
+  html,body{height:100%;margin:0}
+  body{background:#211d18;color:#f3f2ee;font-family:"Microsoft YaHei","PingFang SC",sans-serif}
+  #app,#rotate{min-height:100%;padding:20px;box-sizing:border-box;align-content:center;text-align:center}
+  #app{width:min(100%,480px);margin:auto}
+  h1{margin:0 0 24px;font-size:clamp(28px,8vw,48px);letter-spacing:.1em}
+  .phaseRow{display:flex;align-items:baseline;justify-content:space-between;gap:12px;font-size:14px}
+  #pct{font-variant-numeric:tabular-nums}
+  .meter{height:8px;margin-top:9px;padding:1px;background:#393b36}
+  .meter i{display:block;width:0;height:100%;background:#92bf67}
+  #slow{margin-top:12px;color:#c6c2b8;font-size:13px}
+  #err{display:none;margin-top:16px;color:#ffd0bf}
+  #errMsg{overflow-wrap:anywhere}
+  #retry{padding:7px 20px;border:1px solid #a8a39a;background:#4b473f;color:#fff;font:inherit;cursor:pointer}
+  #rotate{display:none}
+  html.is-portrait #rotate{display:grid;place-content:center;gap:8px}
+  html.is-portrait #app{display:none}
+  #rotate p{margin:0;color:#c6c2b8}
+</style>
+</head>
+<body>
+<main id="app">
+  <h1>MC</h1>
+  <div class="phaseRow">
+    <span id="phase">正在准备…</span>
+    <span id="pct">0%</span>
+  </div>
+  <div id="meter" class="meter" role="progressbar" aria-label="加载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="fill"></i></div>
+  <p id="slow" hidden>网络有点慢，仍在继续加载…</p>
+  <div id="err" role="alert">
+    <h2>加载失败</h2>
+    <p id="errMsg"></p>
+    <button id="retry" type="button">重试</button>
+  </div>
+</main>
+<div id="rotate"><b>请把设备横过来</b><p>MC 使用横屏布局</p></div>
+<noscript>需要启用 JavaScript 才能加载 MC。</noscript>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var fill = $('fill'), meter = $('meter'), phase = $('phase'), pct = $('pct');
+  var slow = $('slow'), err = $('err'), errMsg = $('errMsg');
+  var app = $('app');
+
+  var slowTimer = setTimeout(function () {
+    slow.hidden = false;
+  }, 12000);
+
+  function setPct(p) {
+    if (window.__TM_PROGRESS) { try { window.__TM_PROGRESS(p, null); } catch (e) {} }
+    p = Math.max(0, Math.min(100, p));
+    fill.style.width = p + '%';
+    pct.textContent = Math.round(p) + '%';
+    meter.setAttribute('aria-valuenow', String(Math.round(p)));
+  }
+  function setPhase(t) { phase.textContent = t; if (window.__TM_PROGRESS) { try { window.__TM_PROGRESS(parseFloat(fill.style.width) || 0, t); } catch (e) {} } }
+  function kb(n) {
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    if (n >= 1024) return Math.round(n / 1024) + ' KB';
+    return n + ' B';
+  }
+  function fail(message) {
+    clearTimeout(slowTimer);
+    meter.style.display = 'none';
+    phase.parentNode.style.display = 'none';
+    slow.hidden = true;
+    errMsg.textContent = message || '未知错误';
+    err.style.display = 'block';
+  }
+  $('retry').addEventListener('click', function () { location.reload(); });
+
+  function join(parts) {
+    var n = 0, i;
+    for (i = 0; i < parts.length; i++) n += parts[i].length;
+    var out = new Uint8Array(n), off = 0;
+    for (i = 0; i < parts.length; i++) { out.set(parts[i], off); off += parts[i].length; }
+    return out;
+  }
+
+  // 手机上尽量横屏（浏览器允许时）；不支持就保持竖屏，不影响加载
+  try {
+    if (screen.orientation && screen.orientation.lock) {
+      screen.orientation.lock('landscape').catch(function () {});
+    }
+  } catch (e) {}
+
+  (async function main() {
+    if (typeof DecompressionStream === 'undefined') {
+      fail('当前浏览器版本过旧，不支持页面解压。请更新浏览器后重试。');
+      return;
+    }
+    try {
+      setPhase('正在下载资源');
+      // 可选分包清单（Cloudflare Pages 单文件 ≤25MB 时把 payload.bin 拆成多份）；没有清单就直接下 payload.bin
+      var partNames = ['payload.bin?v=mc1'];
+      try {
+        var mr = await fetch('payload-parts.json?v=mc1', { cache: 'no-store' });
+        if (mr.ok) {
+          var mj = await mr.json();
+          if (mj && Array.isArray(mj.parts) && mj.parts.length) partNames = mj.parts;
+        }
+      } catch (e) {}
+      var parts = [], got = 0;
+      for (var pi = 0; pi < partNames.length; pi++) {
+        var pn = String(partNames[pi] || '');
+        if (!pn) continue;
+        var res = await fetch(pn, { cache: 'default' });
+        if (!res.ok) throw new Error('下载失败（HTTP ' + res.status + '）');
+        var total = Number(res.headers.get('Content-Length')) || 0;
+        var partGot = 0;
+        if (res.body && res.body.getReader) {
+          var reader = res.body.getReader();
+          while (true) {
+            var step = await reader.read();
+            if (step.done) break;
+            parts.push(step.value);
+            got += step.value.length; partGot += step.value.length;
+            var p = total ? ((pi + Math.min(1, partGot / total)) / partNames.length) * 68 : Math.min(58, 10 + Math.log(1 + got / 1048576) * 11);
+            setPct(p);
+            setPhase('正在下载资源 · ' + kb(got) + (total ? ' / ' + kb(total * partNames.length) : ''));
+          }
+        } else {
+          var ab = await res.arrayBuffer();
+          parts.push(new Uint8Array(ab));
+          got += ab.byteLength;
+          setPct(((pi + 1) / partNames.length) * 68);
+        }
+      }
+
+      var buf = join(parts);
+      parts = null;
+
+      if (buf.length > 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+        setPhase('正在解压资源…');
+        setPct(70);
+        meter.classList.add('busy');
+        var packed = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+        var ds = packed.getReader(), out = [], made = 0, lastShown = 0;
+        while (true) {
+          var chunk = await ds.read();
+          if (chunk.done) break;
+          out.push(chunk.value);
+          made += chunk.value.length;
+          if (made - lastShown > 4 * 1048576) {
+            lastShown = made;
+            setPhase('正在解压资源 · 已解压 ' + kb(made));
+            setPct(Math.min(94, 70 + (made / 52428800) * 22));
+          }
+        }
+        buf = join(out);
+        out = null;
+        meter.classList.remove('busy');
+      }
+
+      setPct(97);
+      setPhase('正在进入世界…');
+      var html = new TextDecoder('utf-8').decode(buf);
+      if (html.indexOf('<html') < 0) throw new Error('页面数据格式不正确');
+      setPct(100);
+      clearTimeout(slowTimer);
+      await new Promise(function (r) { setTimeout(r, 160); });
+      app.style.transition = 'opacity .18s ease';
+      app.style.opacity = '0';
+      await new Promise(function (r) { setTimeout(r, 180); });
+      document.open();
+      document.write(html);
+      document.close();
+    } catch (e) {
+      fail(String(e && e.message ? e.message : e));
+    }
+  })();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+# 构建产物（体积大，由 Release 提供）
+payload.bin
+payload_pkg/
+payload_pkg.zip
+toy_pkg/
+toy_pkg.zip
+webmc-standalone.html
+__pycache__/
+*.pyc
+# GitHub Pages 构建产物（由 pages/prepare.py 生成）
+pages-dist/
+
+# 服务器运行时的云存档数据
+clouddata/
+server.js.bak*
+
+node_modules/

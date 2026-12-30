@@ -1,0 +1,1149 @@
+'use strict';
+
+// ---------------------------------------------------------------------------
+// The mods' screen (title: the 模组 button: download / delete), the mods each world has (ticked in 创建新的世界,
+// 编辑世界 and the world list's 模组管理; the page loads the world's own - mods.js), the mods' credits.
+// (the user 11-12: the lists scroll up and down - smoothly, no pages; each mod a card: an item it is known for
+// (index.json "icon"), its Chinese and English names, a line of what it is; a world's mods ticked in a list)
+// ---------------------------------------------------------------------------
+const MOD_BLUE = 'rgba(120,200,255,0.55)';
+
+// ---- smooth scrolling: the list follows a finger / the mouse dragging it and flies on when let go, slowing down;
+// past either end it gives like rubber and springs back; the wheel glides to where it points ----
+class SmoothScroll {
+  constructor() {
+    this.y = 0;
+    this.goal = 0;
+    this.v = 0;
+    this.max = 0;
+    this.held = false;
+    this.t = 0;
+    this.trail = [];
+  }
+  setMax(m) {
+    this.max = Math.max(0, m);
+    if (!this.held && !this.v) this.goal = clamp(this.goal, 0, this.max);
+  }
+  // the finger moved by d (GUI px, down +): the list goes with it - less and less the further past an end
+  drag(d) {
+    const out = this.y < 0 ? -this.y : this.y > this.max ? this.y - this.max : 0;
+    this.y -= d * (out > 0 ? Math.max(0.12, 0.5 - out / 100) : 1);
+    this.goal = this.y;
+    this.held = true;
+    this.v = 0;
+    const now = performance.now();
+    this.trail.push([now, this.y]);
+    while (this.trail.length > 2 && now - this.trail[0][0] > 90) this.trail.shift();
+  }
+  // let go: on at the speed it was moving the last moment (none if the finger had stopped)
+  release() {
+    const tr = this.trail,
+      now = performance.now();
+    this.held = false;
+    this.trail = [];
+    this.goal = clamp(this.y, 0, this.max);
+    if (tr.length < 2 || now - tr[tr.length - 1][0] > 70) return;
+    const dt = (tr[tr.length - 1][0] - tr[0][0]) / 1000;
+    if (dt > 0.005) this.v = clamp((tr[tr.length - 1][1] - tr[0][1]) / dt, -3000, 3000);
+  }
+  wheel(d) {
+    this.v = 0;
+    this.goal = clamp(this.goal + d, 0, this.max);
+  }
+  // each frame: flying on (slowing down; hard past the ends), else gliding to the goal (a wheel's, or back in)
+  step() {
+    const now = performance.now(),
+      dt = this.t ? Math.min(0.05, (now - this.t) / 1000) : 0;
+    this.t = now;
+    if (this.held || !dt) return;
+    const out = () => this.y < 0 || this.y > this.max;
+    if (this.v) {
+      this.y += this.v * dt;
+      this.v *= Math.exp(-(out() ? 30 : 3) * dt);
+      if (Math.abs(this.v) < 8) this.v = 0;
+      this.goal = clamp(this.y, 0, this.max);
+      if (!out()) return;
+    }
+    const goal = clamp(this.goal, 0, this.max),
+      d = goal - this.y;
+    this.y = Math.abs(d) < 0.05 ? goal : this.y + d * (1 - Math.exp(-15 * dt));
+  }
+  moving() {
+    return this.held || !!this.v || Math.abs(clamp(this.goal, 0, this.max) - this.y) > 0.05;
+  }
+}
+
+// ---- a screen with a list of rows that scrolls that way: rows [{ h }] top to bottom, drawRow(ui, row, y) and
+// clickRow(row, mx, y in the row) of its own; the list in this.area ----
+class ModListScreen extends MenuScreen {
+  constructor(game, title) {
+    super(game, title);
+    this.titleY = 10;
+    this.pauses = false;
+    this.sc = new SmoothScroll();
+    this.rows = [];
+    this.contentH = 0;
+    this.area = {
+      x: 0,
+      y: 34,
+      w: 0,
+      h: 0
+    };
+    this.t0 = performance.now();
+  }
+  // the rows' places in the list (y from its top) and how far it scrolls
+  place() {
+    let y = 4;
+    for (const r of this.rows) {
+      r.y = y;
+      y += r.h + 4;
+    }
+    this.contentH = y;
+    this.sc.setMax(y - this.area.h);
+  }
+  // (the scroll on whole device pixels: smooth, and the pixel font stays sharp)
+  offset(ui) {
+    return Math.round(this.sc.y * ui.scale) / ui.scale;
+  }
+  // (a mouse notch is ~100 CSS px; a touchpad sends small steps as it goes)
+  wheel(ui, dy) {
+    this.sc.wheel(Math.abs(dy) < 4 ? Math.sign(dy) * 30 : clamp(dy * ui.dpr / ui.scale, -90, 90));
+  }
+  // touch (touch.js): a finger down stops the list flying (and that tap isn't a click), its move, letting go
+  touchHold() {
+    this.halted = Math.abs(this.sc.v) > 60;
+    this.sc.v = 0;
+  }
+  scrollPx(d) {
+    this.sc.drag(d);
+  }
+  scrollRelease() {
+    this.sc.release();
+  }
+  inArea(mx, my) {
+    const a = this.area;
+    return mx >= a.x - 4 && mx < a.x + a.w + 8 && my >= a.y && my < a.y + a.h;
+  }
+  // the mouse: pressed in the list, it drags it once moved; let go without moving, a click on the row there
+  mouseDown(ui, mx, my, b) {
+    if (b === 0 && this.inArea(mx, my)) {
+      this.press = {
+        y: my,
+        ly: my,
+        moved: false,
+        stop: this.halted || Math.abs(this.sc.v) > 60
+      };
+      this.halted = false;
+      this.sc.v = 0;
+      return;
+    }
+    super.mouseDown(ui, mx, my, b);
+  }
+  mouseMove(ui, mx, my) {
+    const p = this.press;
+    if (p && ui.mouse.down) {
+      if (!p.moved && Math.abs(my - p.y) > 3) {
+        p.moved = true;
+        p.ly = p.y;
+      }
+      if (p.moved) {
+        this.sc.drag(my - p.ly);
+        p.ly = my;
+      }
+      return;
+    }
+    super.mouseMove(ui, mx, my);
+  }
+  mouseUp(ui, mx, my) {
+    const p = this.press;
+    this.press = null;
+    if (p && p.moved) this.sc.release();else if (p && !p.stop && this.inArea(mx, my)) {
+      const ly = my - this.area.y + this.offset(ui),
+        r = this.rows.find(r => ly >= r.y && ly < r.y + r.h);
+      if (r) this.clickRow(r, mx, ly - r.y);
+    }
+    super.mouseUp(ui, mx, my);
+  }
+  // the row under the mouse (not while the list is dragged; a finger leaves the mouse off the screen)
+  hover(ui, r, y) {
+    const a = this.area,
+      mx = ui.mouse.x,
+      my = ui.mouse.y;
+    return !(this.press && this.press.moved) && !this.sc.held && mx >= a.x && mx < a.x + a.w && my >= Math.max(a.y, y) && my < Math.min(a.y + a.h, y + r.h);
+  }
+  // the list: its background, the rows in view (each fading in a little after the one above when the list comes),
+  // shadows where it goes on under the edges, the bar on the right
+  drawList(ui) {
+    this.sc.step();
+    const c = ui.ctx,
+      a = this.area,
+      oy = this.offset(ui),
+      t = performance.now() - this.t0;
+    ui.listBackground(a.y, a.y + a.h);
+    c.save();
+    c.beginPath();
+    c.rect(0, a.y, ui.w, a.h);
+    c.clip();
+    this.rows.forEach((r, i) => {
+      const y = a.y + r.y - oy;
+      if (y + r.h < a.y || y > a.y + a.h) return;
+      const k = clamp((t - i * 45) / 220, 0, 1);
+      if (k <= 0) return;
+      c.globalAlpha = k;
+      this.drawRow(ui, r, y + Math.round((1 - k) * (1 - k) * 8));
+      c.globalAlpha = 1;
+    });
+    let g = c.createLinearGradient(0, a.y, 0, a.y + 6);
+    g.addColorStop(0, 'rgba(0,0,0,0.5)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = g;
+    c.fillRect(0, a.y, ui.w, 6);
+    g = c.createLinearGradient(0, a.y + a.h - 6, 0, a.y + a.h);
+    g.addColorStop(0, 'rgba(0,0,0,0)');
+    g.addColorStop(1, 'rgba(0,0,0,0.5)');
+    c.fillStyle = g;
+    c.fillRect(0, a.y + a.h - 6, ui.w, 6);
+    c.restore();
+    if (this.sc.max > 0) {
+      const h = a.h - 4,
+        bh = Math.max(16, Math.round(h * a.h / this.contentH)),
+        f = clamp(this.sc.y / this.sc.max, 0, 1);
+      const bx = a.x + a.w + 4,
+        by = a.y + 2 + Math.round((h - bh) * f);
+      c.fillStyle = 'rgba(0,0,0,0.45)';
+      c.fillRect(bx, a.y + 2, 3, h);
+      c.fillStyle = this.sc.moving() ? 'rgba(255,255,255,0.8)' : 'rgba(255,255,255,0.45)';
+      c.fillRect(bx, by, 3, bh);
+    }
+  }
+}
+
+// a mod's icon (index.json "icon": 16 px pictures drawn sharp, the 3D block ones bigger and smooth) in a slot like
+// the inventory's; a mod without one (one installed with the SDK): the first character of its name
+const modIconImgs = new Map();
+function drawModIcon(ui, m, x, y, s) {
+  const c = ui.ctx;
+  c.fillStyle = '#373737';
+  c.fillRect(x, y, s + 2, s + 2);
+  c.fillStyle = '#FFFFFF';
+  c.fillRect(x + 1, y + 1, s + 1, s + 1);
+  c.fillStyle = '#8B8B8B';
+  c.fillRect(x + 1, y + 1, s, s);
+  let im = m.icon ? modIconImgs.get(m.id) : null;
+  if (m.icon && !im) {
+    im = new Image();
+    im.src = m.icon;
+    modIconImgs.set(m.id, im);
+  }
+  if (im && im.complete && im.naturalWidth) {
+    c.imageSmoothingEnabled = im.naturalWidth > 16;
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(im, x + 1, y + 1, s, s);
+    c.imageSmoothingEnabled = false;
+  } else Font.center(c, String(m.name || m.id).slice(0, 1), x + 1 + s / 2, y + 1 + Math.floor((s - 8) / 2), '#FFFFFF');
+}
+// a card's frame: 1 px round it
+function modFrame(c, x, y, w, h) {
+  c.fillRect(x, y, w, 1);
+  c.fillRect(x, y + h - 1, w, 1);
+  c.fillRect(x, y + 1, 1, h - 2);
+  c.fillRect(x + w - 1, y + 1, 1, h - 2);
+}
+// text in lines of at most w, at most max of them (the last cut with …); a line ends after a comma / 、 / space near its
+// end when there is one (金属 was split over two lines), and no line starts with one
+function modWrap(text, w, max) {
+  const lines = [],
+    BRK = '，、。；：！？ ,;:';
+  let line = '';
+  for (const ch of String(text || '')) {
+    if (line && Font.width(line + ch) > w && !BRK.includes(ch)) {
+      let cut = -1;
+      for (let i = line.length - 1; i >= Math.max(1, line.length - 8); i--) if (BRK.includes(line[i])) {
+        cut = i + 1;
+        break;
+      }
+      if (cut > 0 && cut < line.length) {
+        lines.push(line.slice(0, cut));
+        line = line.slice(cut);
+      } else {
+        lines.push(line);
+        line = '';
+      }
+    }
+    line += ch;
+  }
+  if (line) lines.push(line);
+  if (lines.length > max) {
+    lines.length = max;
+    lines[max - 1] = fitText(lines[max - 1] + '……', w);
+  }
+  return lines.length ? lines : [''];
+}
+const modMB = n => n < 102400 ? Math.max(1, Math.round(n / 1024)) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+// the name: Chinese, then the English one in grey (cut to what is left of w)
+function drawModName(c, m, x, y, w) {
+  const zh = fitText(m.name || m.id, w),
+    nw = Font.width(zh);
+  Font.draw(c, zh, x, y, '#FFFFFF');
+  if (m.en && nw + 6 < w - 12) Font.draw(c, fitText(m.en, w - nw - 6), x + nw + 6, y, '#9A9A9A');
+}
+
+// ---- the mods' screen: every mod as a card - download, delete, or built in ----
+class ModsScreen extends ModListScreen {
+  constructor(game, parent) {
+    super(game, '模组');
+    this.parent = parent;
+    this.list = null;
+    this.note = '正在读取模组列表…';
+    this.noteColor = '#A0A0A0';
+    Mods.loadIndex().then(ix => {
+      this.list = Mods.listed(ix);
+      this.note = '';
+      this.t0 = performance.now();
+      this.layout();
+      if (Mods.dl && !Mods.dl.background) this.follow((ix.mods || []).find(m => m.id === Mods.dl.id));
+    }).catch(e => {
+      this.list = Mods.listed({ mods: [] });
+      this.note = e.message;
+      this.noteColor = '#FF5555';
+      this.layout();
+    });
+  }
+  layout() {
+    const u = this.game.ui,
+      cx = u.w / 2,
+      W = Math.min(u.w - 28, 340);
+    this.area = {
+      x: Math.floor(cx - W / 2),
+      y: 34,
+      w: W,
+      h: u.h - 34 - 48
+    };
+    this.textW = W - 45 - 72;
+    // (a tapped card opens under it to its usage - index.json "usage", the user 11-13: players didn't know how to use
+    // 连锁挖矿; it stays open as the list is laid out again)
+    const was = new Set((this.rows || []).filter(r => r.open).map(r => r.m.id));
+    this.rows = (this.list || []).map(m => {
+      const lines = modWrap(m.brief || m.desc || '', this.textW, 2),
+        top = 32 + lines.length * 10 + (m.usage && m.usage.length ? 10 : 0),
+        open = was.has(m.id) && !!(m.usage && m.usage.length);
+      const use = open ? m.usage.flatMap(t => modWrap(t, W - 51, 4)) : [];
+      return {
+        m,
+        lines,
+        top,
+        open,
+        use,
+        h: top + (open ? use.length * 10 + 16 : 0)
+      };
+    });
+    this.place();
+    this.widgets = [{
+      x: cx - 100,
+      y: u.h - 28,
+      w: 200,
+      h: 20,
+      label: '完成',
+      onClick: () => this.back()
+    }];
+  }
+  back() {
+    this.game.ui.open(this.parent);
+  }
+  onEsc() {
+    this.back();
+  }
+  // the player's download going on (not one fetched ahead), or its bar still running
+  busy(id) {
+    return !!Mods.dl && !Mods.dl.background && Mods.dl.id === id || !!this.anim && this.anim.id === id;
+  }
+  anyBusy() {
+    return !!Mods.dl && !Mods.dl.background || !!this.anim;
+  }
+  // the bar: the real progress - but at least a second and a half from the click to full, also when everything was
+  // already fetched ahead
+  shown() {
+    const d = Mods.dl,
+      real = d && !d.background ? d.total ? Math.min(1, d.done / d.total) : 0 : 1;
+    return this.anim ? Math.min(real, (performance.now() - this.anim.t0) / 1500) : real;
+  }
+  download(m) {
+    this.anim = {
+      id: m.id,
+      t0: performance.now()
+    };
+    Mods.download(m).catch(() => {});
+    this.layout();
+    this.follow(m);
+  }
+  // the end of a download (started here or before): its note, the buttons again
+  async follow(m) {
+    if (!m || !Mods.dl) {
+      this.anim = null;
+      return;
+    }
+    let ok = true;
+    try {
+      await Mods.dl.promise;
+    } catch (e) {
+      ok = false;
+      this.note = '下载失败：' + e.message + '（再点下载会从断开的地方接着下）';
+      this.noteColor = '#FF5555';
+    }
+    if (ok && this.anim) {
+      const left = 1500 - (performance.now() - this.anim.t0);
+      if (left > 0) await new Promise(r => setTimeout(r, left));
+    }
+    this.anim = null;
+    if (ok) {
+      this.note = m.name + ' 下载好了：在「单人游戏」里选中世界，点「模组管理」装上';
+      this.noteColor = '#80FF80';
+    }
+    if (this.game.ui.screen === this) this.layout();
+  }
+  remove(m) {
+    if (m.userMod || Mods.isUserMod(m.id)) {
+      Mods.removeUserMod(m.id);
+      this.note = '已卸载本地模组「' + m.name + '」——重新加载 / 再进世界后生效';
+      this.noteColor = '#FFD24A';
+      this.list = Mods.listed();
+      this.layout();
+      return;
+    }
+    Mods.remove(m.id);
+    this.note = '已删除 ' + m.name + ' 的资源';
+    this.noteColor = '#A0A0A0';
+    this.layout();
+  }
+  // a card's button (none for one built in), at the card's y
+  // the right column of a card: its button (download / delete; none built in) over its tutorial map's, when it has one -
+  // the two centred together
+  btnY(r, y, i) {
+    const two = !!r.m.tutorial && (typeof Live === 'undefined' || Live.on('mods.tutorials'));
+    return y + Math.floor(((r.top || r.h) - (two ? 38 : 18)) / 2) + (two ? i * 20 : 0);
+  }
+  action(r, y) {
+    const m = r.m,
+      a = this.area;
+    if (Mods.always.includes(m.id)) return null;
+    const got = Mods.isDownloaded(m.id),
+      busy = this.busy(m.id);
+    return {
+      x: a.x + a.w - 66,
+      y: this.btnY(r, y, 0),
+      w: 60,
+      h: 18,
+      enabled: !this.anyBusy(),
+      glowBlue: !got && !busy,
+      label: busy ? Math.round(this.shown() * 100) + '%' : got ? '删除' : '下载',
+      act: () => got ? this.remove(m) : this.download(m)
+    };
+  }
+  // 教程地图 (the user 11-13: the demo maps made for the videos, in the game): a world of its own with the mod and the map
+  tutorial(r, y) {
+    const m = r.m,
+      a = this.area,
+      t = m.tutorial;
+    if (!t || !(typeof Live === 'undefined' || Live.on('mods.tutorials'))) return null; // (the admin panel can hide them: js/live.js)
+    const got = Mods.isDownloaded(m.id);
+    return {
+      x: a.x + a.w - 66,
+      y: this.btnY(r, y, 1),
+      w: 60,
+      h: 18,
+      enabled: got && !this.anyBusy(),
+      gold: got,
+      label: '教程地图',
+      tip: got ? ['一张专门的教程世界：沿路线体验' + m.name + '的玩法', '输入 /demo reset 整张地图重置'] : ['先下载' + m.name],
+      act: () => openTutorial(this.game, m)
+    };
+  }
+  clickRow(r, mx, ry) {
+    for (const b of [this.action(r, 0), this.tutorial(r, 0)]) {
+      if (b && b.enabled && mx >= b.x && mx < b.x + b.w && ry >= b.y - 1 && ry < b.y + b.h + 1) {
+        Sound.init();
+        Sound.click();
+        b.act();
+        return;
+      }
+    }
+    // (anywhere else on the card: its usage, open or shut)
+    if (r.m.usage && r.m.usage.length) {
+      Sound.init();
+      Sound.click();
+      r.open = !r.open;
+      this.layout();
+    }
+  }
+  drawRow(ui, r, y) {
+    const c = ui.ctx,
+      a = this.area,
+      m = r.m,
+      hov = this.hover(ui, r, y),
+      x = a.x,
+      W = a.w;
+    const built = Mods.always.includes(m.id),
+      got = Mods.isDownloaded(m.id),
+      busy = this.busy(m.id);
+    c.fillStyle = hov ? 'rgba(255,255,255,0.09)' : 'rgba(0,0,0,0.42)';
+    c.fillRect(x, y, W, r.h);
+    c.fillStyle = hov ? 'rgba(255,255,255,0.5)' : 'rgba(255,255,255,0.13)';
+    modFrame(c, x, y, W, r.h);
+    // (a strip down the left: gold built in, green downloaded)
+    if (built || got) {
+      c.fillStyle = built ? '#E8B73A' : '#5FD35F';
+      c.fillRect(x + 1, y + 1, 2, r.h - 2);
+    }
+    drawModIcon(ui, m, x + 6, y + Math.floor((r.top - 34) / 2), 32);
+    const tx = x + 45,
+      tw = this.textW;
+    drawModName(c, m, tx, y + 6, tw);
+    r.lines.forEach((l, i) => Font.draw(c, l, tx, y + 17 + i * 10, '#D2D2D2'));
+    const my = y + 17 + r.lines.length * 10,
+      meta = (m.author || '') + ' · ' + (m.license || '') + (built ? '' : ' · ' + modMB(m.size || 0));
+    const mt = fitText(meta, tw - 36);
+    Font.draw(c, mt, tx, my, '#7F7F7F');
+    if (got && !built && !busy) Font.draw(c, '已下载', tx + Font.width(mt) + 6, my, '#7FD87F');
+    const b = this.action(r, y),
+      tb = this.tutorial(r, y);
+    if (b) ui.button(b);else Font.center(c, '已内置', x + W - 36, tb ? this.btnY(r, y, 0) + 5 : y + Math.floor((r.top - 8) / 2), '#F2C94C');
+    // the usage: a hint to tap while shut; open, its lines under a thin rule
+    if (m.usage && m.usage.length) {
+      if (!r.open) Font.draw(c, '点开看用法 »', tx, my + 10, '#6FB8FF');else {
+        c.fillStyle = 'rgba(255,255,255,0.12)';
+        c.fillRect(x + 6, y + r.top, W - 12, 1);
+        Font.draw(c, '用法', x + 6, y + r.top + 5, '#FFD24A');
+        r.use.forEach((l, i) => Font.draw(c, l, x + 33, y + r.top + 5 + i * 10, '#E6E6E6'));
+        Font.draw(c, '« 收起', x + W - 6 - Font.width('« 收起'), y + r.h - 11, '#6FB8FF');
+      }
+    }
+    if (tb) ui.button(tb);
+    if (busy) {
+      c.fillStyle = 'rgba(0,0,0,0.55)';
+      c.fillRect(x + 1, y + r.h - 3, W - 2, 2);
+      c.fillStyle = '#4AA8FF';
+      c.fillRect(x + 1, y + r.h - 3, Math.round((W - 2) * this.shown()), 2);
+    }
+  }
+  drawExtra(ui) {
+    const c = ui.ctx,
+      cx = ui.w / 2;
+    Font.center(c, fitText('下载后，在「单人游戏」里选中世界，点「模组管理」勾选要装的模组', ui.w - 16), cx, 22, '#A0A0A0');
+    this.drawList(ui);
+    if (this.list && !this.list.length && !this.note) Font.center(c, '还没有模组', cx, this.area.y + 20, '#A0A0A0');
+    if (this.note) Font.center(c, fitText(this.note, ui.w - 16), cx, ui.h - 42, this.noteColor);
+  }
+}
+
+// ---- a world's mods (创建新的世界 / 编辑世界 / 模组管理): every mod with a box to tick; one not downloaded yet
+// is shown greyed out - a tap on it opens the mods' screen to download it ----
+class ModPickScreen extends ModListScreen {
+  constructor(game, parent, chosen, onDone, opts = {}) {
+    super(game, opts.title || '世界的模组');
+    this.parent = parent;
+    this.chosen = new Set(chosen || []);
+    this.was = new Set(opts.was || chosen || []);
+    this.onDone = onDone;
+    this.opts = opts;
+    this.list = null;
+    Mods.loadIndex().then(ix => {
+      this.list = Mods.listed(ix);
+      this.t0 = performance.now();
+      this.layout();
+    }).catch(() => {
+      this.list = Mods.listed({ mods: [] });
+      this.layout();
+    });
+  }
+  layout() {
+    const u = this.game.ui,
+      cx = u.w / 2,
+      W = Math.min(u.w - 28, 320);
+    this.area = {
+      x: Math.floor(cx - W / 2),
+      y: 34,
+      w: W,
+      h: u.h - 34 - 50
+    };
+    this.rows = (this.list || []).map(m => ({
+      m,
+      h: 32
+    }));
+    this.place();
+    const bw = Math.min(100, Math.floor((Math.min(u.w - 16, 316) - 8) / 3)),
+      x0 = Math.floor(cx - (bw * 3 + 8) / 2);
+    this.widgets = [{
+      x: x0,
+      y: u.h - 28,
+      w: bw,
+      h: 20,
+      label: () => this.saving ? '正在保存…' : '保存选择',
+      enabled: !this.saving,
+      onClick: () => this.done()
+    }, {
+      x: x0 + bw + 4,
+      y: u.h - 28,
+      w: bw,
+      h: 20,
+      label: '下载模组…',
+      onClick: () => this.toDownloads()
+    }, {
+      x: x0 + 2 * bw + 8,
+      y: u.h - 28,
+      w: bw,
+      h: 20,
+      label: '取消',
+      onClick: () => this.onEsc()
+    }];
+  }
+  // (back here after, with the ticks as they are)
+  toDownloads() {
+    this.game.ui.open(new ModsScreen(this.game, new ModPickScreen(this.game, this.parent, [...this.chosen], this.onDone, Object.assign({}, this.opts, {
+      was: [...this.was]
+    }))));
+  }
+  async done() {
+    if (this.saving) return;
+    this.saving = true;
+    this.error = '';
+    this.layout();
+    try {
+      await this.onDone([...this.chosen]);
+      if (this.game.ui.screen === this) this.game.ui.open(this.parent);
+    } catch (e) {
+      this.error = '保存失败，请重试';
+    } finally {
+      this.saving = false;
+      if (this.game.ui.screen === this) this.layout();
+    }
+  }
+  onEsc() {
+    if (!this.saving) this.game.ui.open(this.parent);
+  }
+  gone() {
+    return [...this.was].filter(id => !this.chosen.has(id));
+  }
+  clickRow(r) {
+    const id = r.m.id;
+    Sound.init();
+    Sound.click();
+    if (this.saving) return;
+    if (!Mods.isDownloaded(id)) {
+      this.toDownloads();
+      return;
+    }
+    if (this.chosen.has(id)) this.chosen.delete(id);else this.chosen.add(id);
+    r.flip = performance.now();
+  }
+  drawRow(ui, r, y) {
+    const c = ui.ctx,
+      a = this.area,
+      m = r.m,
+      hov = this.hover(ui, r, y),
+      x = a.x,
+      W = a.w;
+    const got = Mods.isDownloaded(m.id),
+      on = got && this.chosen.has(m.id);
+    if (!got) c.globalAlpha *= 0.6;
+    c.fillStyle = on ? hov ? 'rgba(70,150,255,0.34)' : 'rgba(50,130,255,0.24)' : hov ? 'rgba(255,255,255,0.09)' : 'rgba(0,0,0,0.42)';
+    c.fillRect(x, y, W, r.h);
+    c.fillStyle = on ? 'rgba(120,190,255,0.85)' : hov ? 'rgba(255,255,255,0.5)' : 'rgba(255,255,255,0.13)';
+    modFrame(c, x, y, W, r.h);
+    // the box: ticked with a pop (it grows from small for a moment)
+    const bx = x + 8,
+      by = y + 10;
+    c.fillStyle = hov ? '#FFFFFF' : '#A0A0A0';
+    modFrame(c, bx, by, 12, 12);
+    c.fillStyle = on ? '#2F7FE0' : '#101010';
+    c.fillRect(bx + 1, by + 1, 10, 10);
+    if (on) {
+      const k = r.flip ? clamp((performance.now() - r.flip) / 140, 0, 1) : 1,
+        s = 0.55 + 0.45 * k;
+      c.save();
+      c.translate(bx + 6, by + 6);
+      c.scale(s, s);
+      c.fillStyle = '#FFFFFF';
+      // (the tick, 2 px thick: down the short side, up the long one)
+      for (let i = 0; i < 3; i++) c.fillRect(-4 + i, -1 + i, 2, 2);
+      for (let i = 0; i < 5; i++) c.fillRect(-1 + i, 1 - i, 2, 2);
+      c.restore();
+    }
+    drawModIcon(ui, m, x + 26, y + 3, 24);
+    const tx = x + 58,
+      tw = W - 58 - (got ? 8 : 52);
+    drawModName(c, m, tx, y + 6, tw);
+    Font.draw(c, fitText(m.brief || m.desc || '', tw), tx, y + 18, '#A8A8A8');
+    if (!got) Font.draw(c, '未下载', x + W - 46, y + 12, '#FF9090');
+    if (!got) c.globalAlpha /= 0.6;
+  }
+  drawExtra(ui) {
+    const c = ui.ctx,
+      cx = ui.w / 2;
+    Font.center(c, fitText(this.opts.world ? '世界：' + this.opts.world.name : '勾选这个世界要装的模组（可以装多个）', ui.w - 16), cx, 22, '#A0A0A0');
+    this.drawList(ui);
+    if (!this.list) Font.center(c, '正在读取模组列表…', cx, this.area.y + 20, '#A0A0A0');else if (!this.list.length) Font.center(c, '还没有模组', cx, this.area.y + 20, '#A0A0A0');
+    // (taking one away from a world that has it: its blocks and items there are gone)
+    if (this.error) {
+      Font.center(c, this.error, cx, ui.h - 43, '#FF5555');
+      return;
+    }
+    const gone = this.gone();
+    if (this.opts.existing && gone.length) Font.center(c, fitText('去掉 ' + gone.map(id => Mods.nameOf(id)).join('、') + ' 后，世界里它的方块和物品会消失', ui.w - 16), cx, ui.h - 43, '#FF5555');else Font.center(c, fitText('本世界已选 ' + this.chosen.size + ' 个 · 列表里未勾选的模组不会加载', ui.w - 16), cx, ui.h - 43, '#A0A0A0');
+  }
+}
+// a mod's tutorial map (index.json "tutorial": { mod, name, seed, difficulty }): its world if there is one, else made -
+// superflat, survival with cheats on, with the mod and the map's own (it builds itself on entering: tcdemo, fddemo)
+async function openTutorial(g, m) {
+  const t = m.tutorial;
+  if (!t) return;
+  if (!Mods.isDownloaded(t.mod)) Mods.markDownloaded(t.mod); // (the mod downloaded before tutorials came)
+  if (typeof Telemetry !== 'undefined' && Telemetry.count) Telemetry.count('mods_tutorial:' + m.id);
+  let list = [];
+  try {
+    list = await DB.listWorlds();
+  } catch (e) {}
+  const w = list.find(x => (x.mods || []).includes(t.mod));
+  if (w) {
+    g.ui.hideInput && g.ui.hideInput();
+    g.loadWorld(w.id);
+    return;
+  }
+  Mods.reloadWith([m.id, t.mod], {
+    create: [t.name, t.seed, 'survival', true, {
+      cheats: true,
+      difficulty: t.difficulty || 0
+    }]
+  });
+}
+function openModsScreen(g, parent) {
+  g.ui.open(new ModsScreen(g, parent));
+}
+const modNames = ids => ids && ids.length ? ids.map(id => Mods.nameOf(id)).join('、') : '无';
+
+// the title: a 模组 button under the others
+(() => {
+  const lay = TitleScreen.prototype.layout;
+  TitleScreen.prototype.layout = function () {
+    lay.call(this);
+    // (under 皮肤和披风 / 反馈问题; the options row moves 12 down to make room - at l + 108 it covered the bottom lines)
+    // (glowBlue: the blue shine of 触控设置 - the flat light-blue fill looked plain, the user 11-07)
+    const u = this.game.ui,
+      cx = u.w / 2,
+      l = Math.floor(u.h / 4 + 48);
+    // (the admin panel can take the mods' ways in away: js/live.js title.mods)
+    if (typeof Live === 'undefined' || Live.on('title.mods')) {
+      for (const w of this.widgets) if (w.y === l + 84) w.y += 12;
+      this.widgets.push({
+        x: cx - 100,
+        y: l + 72,
+        w: 200,
+        h: 20,
+        label: '模组',
+        glowBlue: true,
+        tip: ['下载模组；在「单人游戏」里选中世界，点「模组管理」勾选'],
+        onClick: () => openModsScreen(this.game, this)
+      });
+    }
+    // (the page loaded again for a world: on into it, once)
+    const b = Mods.boot;
+    if (b && !b.done && (b.open || b.create)) {
+      b.done = true;
+      const g = this.game;
+      setTimeout(() => {
+        if (b.open) g.loadWorld(b.open);else g.createWorld(...b.create);
+      }, 0);
+    }
+  };
+  Mods.loadIndex().catch(() => {});
+})();
+
+// ---- a world's mods ----
+(() => {
+  // making one: the mods picked (CreateWorldScreen's 游戏 tab); other than those loaded - the page loads again with them
+  const cl = CreateWorldScreen.prototype.layout;
+  CreateWorldScreen.prototype.layout = function () {
+    if (this.mods === undefined) this.mods = Mods.forWorld(this.from);
+    cl.call(this);
+    if (this.tab !== 0) return;
+    const u = this.game.ui,
+      cx = u.w / 2,
+      foot = this.widgets.find(w => w.label === '创建新的世界');
+    const last = this.widgets.filter(w => w !== foot && w.label !== '取消').reduce((a, w) => Math.max(a, w.y), 0);
+    const y = Math.min(last + 28, u.h - 56);
+    this.widgets.push({
+      x: cx - 105,
+      y,
+      w: 210,
+      h: 20,
+      glowBlue: true,
+      label: () => fitText('模组：' + modNames(this.mods), 200),
+      tip: ['这个世界装的模组（可以装多个）'],
+      onClick: () => {
+        this.game.ui.hideInput();
+        this.game.ui.open(new ModPickScreen(this.game, this, this.mods, m => {
+          this.mods = m;
+        }));
+      }
+    });
+  };
+  const cc = CreateWorldScreen.prototype.create;
+  CreateWorldScreen.prototype.create = function () {
+    const mods = this.mods || [];
+    if (!Mods.same(mods, Mods.active)) {
+      const hc = this.mode === 'hardcore';
+      this.game.ui.hideInput();
+      Mods.reloadWith(mods, {
+        create: [this.name.trim() || '新的世界', this.seed.trim(), hc ? 'survival' : this.mode, this.flat, {
+          hardcore: hc,
+          difficulty: hc ? 3 : this.difficulty,
+          cheats: !hc && this.cheats,
+          structures: this.structures,
+          bonus: this.bonus
+        }]
+      });
+      return;
+    }
+    return cc.call(this);
+  };
+  // (重建 keeps the world's mods: CreateWorldScreen(game, parent, from) - this.from)
+  // a world saved without a list of mods (one just made - createWorld saves it, then opens it): it has the mods this
+  // page runs (the page always runs the mods of the world being played)
+  if (typeof DB !== 'undefined' && DB.putWorld) {
+    const pw = DB.putWorld.bind(DB);
+    DB.putWorld = function (m, ...a) {
+      if (m && m.mods === undefined) m.mods = Mods.active.slice();
+      return pw(m, ...a);
+    };
+  }
+  // editing one: its mods changed (a mod taken away: its blocks there are gone the next time it is opened)
+  const el = EditWorldScreen.prototype.layout;
+  EditWorldScreen.prototype.layout = function () {
+    if (this.mods === undefined) this.mods = Mods.forWorld(this.world);
+    el.call(this);
+    const u = this.game.ui,
+      cx = u.w / 2;
+    this.widgets.push({
+      x: cx - 100,
+      y: 197,
+      w: 200,
+      h: 20,
+      glowBlue: true,
+      label: () => fitText('模组：' + modNames(this.mods), 190),
+      tip: ['这个世界装的模组（可以装多个）'],
+      onClick: () => {
+        this.game.ui.hideInput();
+        this.game.ui.open(new ModPickScreen(this.game, this, this.mods, m => {
+          this.mods = m;
+        }, {
+          existing: true
+        }));
+      }
+    });
+  };
+  const es = EditWorldScreen.prototype.save;
+  EditWorldScreen.prototype.save = async function () {
+    this.world.mods = [...(this.mods || [])];
+    return es.call(this);
+  };
+  // opening one: its mods downloaded (else the mods' screen), the page loaded with them (else loaded again for it)
+  const lw = Game.prototype.loadWorld;
+  Game.prototype.loadWorld = async function (id) {
+    const meta = await DB.getWorld(id),
+      want = Mods.forWorld(meta);
+    // (the list only names the mods: not waited for without any, nor more than 3 s - on a stalled connection the click
+    // seemed to do nothing, 11-10)
+    if (want.length) try {
+      await Promise.race([Mods.loadIndex(), new Promise(r => setTimeout(r, 3000))]);
+    } catch (e) {}
+    const missing = want.filter(m => !Mods.isDownloaded(m));
+    if (missing.length) {
+      this.ui.open(new ConfirmScreen(this, '这个世界用了模组：' + modNames(missing), '先在「模组」里下载，再打开这个世界', '去模组', yes => yes ? openModsScreen(this, new WorldListScreen(this)) : this.ui.open(new WorldListScreen(this))));
+      return;
+    }
+    if (!Mods.same(want, Mods.active)) {
+      this.ui.hideInput && this.ui.hideInput();
+      this.ui.open(new LoadingModsScreen(this, want));
+      Mods.reloadWith(want, {
+        open: id
+      });
+      return;
+    }
+    this.modTips = Mods.active.length ? {
+      at: 0
+    } : null;
+    return lw.call(this, id);
+  };
+  // (the user 11-13: many didn't know how to use 连锁挖矿 - on entering a world with mods, a line for each in the chat,
+  // index.json "hint", a moment after the welcome line; again each time a world is opened)
+  const tk = Game.prototype.tick;
+  Game.prototype.tick = function (...a) {
+    const T = this.modTips;
+    if (T && this.state === 'play' && !this.net) {
+      if (!T.at) T.at = performance.now();else if (performance.now() - T.at > 1500) {
+        this.modTips = null;
+        const ms = (Mods.index && Mods.index.mods || []).filter(m => Mods.active.includes(m.id) && m.hint);
+        if (ms.length) {
+          this.ui.message('这个世界装了模组（「模组」界面里点开卡片能看详细用法）：', '#FFD24A');
+          for (const m of ms) this.ui.message('【' + m.name + '】' + m.hint, '#9FDCFF');
+        }
+      }
+    }
+    return tk.apply(this, a);
+  };
+  // the world list: 模组管理 - a row of its own under the other buttons (they and the list's bottom move up for it), lit
+  // and clickable once a world is picked: its mods ticked in a list (the user 11-12)
+  const wl = WorldListScreen.prototype.layout;
+  WorldListScreen.prototype.layout = function () {
+    wl.call(this);
+    if (!(typeof Live === 'undefined' || Live.on('title.mods'))) return;
+    const u = this.game.ui,
+      cx = u.w / 2,
+      g = this.game,
+      w = this.shown()[this.sel];
+    for (const b of this.widgets) b.y -= 24;
+    this.listBottom -= 24;
+    this.widgets.push({
+      x: cx - 154,
+      y: u.h - 28,
+      w: 308,
+      h: 20,
+      enabled: !!w,
+      glowBlue: !!w,
+      label: () => !w ? '模组管理（先选中一个世界）' : fitText('模组管理：' + modNames(Mods.forWorld(w)), 296),
+      tip: ['选中的世界装哪些模组：勾选（可以装多个）'],
+      onClick: () => {
+        g.ui.hideInput();
+        g.ui.open(new ModPickScreen(g, this, Mods.forWorld(w), async mods => {
+          await DB.putWorld({ ...w, mods });
+          w.mods = mods;
+        }, {
+          existing: true,
+          title: '模组管理',
+          world: w
+        }));
+      }
+    });
+  };
+  // the world list: a world's mods under its name
+  const wd = WorldListScreen.prototype.drawExtra;
+  WorldListScreen.prototype.drawExtra = function (ui) {
+    wd.call(this, ui);
+    if (!this.worlds) return;
+    const c = ui.ctx,
+      cx = ui.w / 2,
+      top = this.listTop,
+      bottom = this.listBottom,
+      rowH = 36,
+      x0 = Math.floor(cx - this.rowW / 2) + 2;
+    const list = this.shown(),
+      vis = Math.floor((bottom - top - 4) / rowH);
+    c.save();
+    c.beginPath();
+    c.rect(0, top, ui.w, bottom - top);
+    c.clip();
+    list.slice(this.scroll, this.scroll + vis + 1).forEach((w, i) => {
+      if (!w.mods || !w.mods.length) return;
+      const y = top + 4 + i * rowH,
+        t = '模组：' + modNames(w.mods),
+        tw = Font.width(t);
+      Font.draw(c, fitText(t, 110), x0 + this.rowW - 6 - Math.min(110, tw), y + 1, '#80C8FF');
+    });
+    c.restore();
+  };
+})();
+// (while the page loads again for a world's mods)
+class LoadingModsScreen extends MenuScreen {
+  constructor(game, mods) {
+    super(game, null);
+    this.mods = mods;
+    this.pauses = false;
+  }
+  layout() {
+    this.widgets = [];
+  }
+  drawExtra(ui) {
+    Font.center(ui.ctx, mods_loadingText(this.mods), ui.w / 2, ui.h / 2 - 4, '#FFFFFF');
+  }
+}
+const mods_loadingText = mods => mods.length ? '正在加载模组：' + modNames(mods) + '…' : '正在卸下模组…';
+
+// ---------------------------------------------------------------------------
+// 内置的「更多玩法」模组（这一版新增，开源版自带，不需要下载）
+//
+// 全部走游戏自己的模组接口（modapi.js 的 MC.code），所以：
+//   - 只影响单人世界（联机房间仍是原版逻辑，和别处的模组一样）
+//   - 任何一个模组出错只会记一条日志 + 聊天里提示一次，游戏继续
+//   - 状态按世界存（api.store），换了世界不会串
+// 辅助类：信息 HUD（F9）、夜视（F10）、水下呼吸
+// 玩法类：吸血、幸运矿工、精英掉落、缓降（F7）
+// ---------------------------------------------------------------------------
+(function () {
+  if (typeof MC === 'undefined' || !MC.code) return;
+  const active = BUILT_IN_ADDONS.filter(mod => Mods.has(mod.id));
+  const register = (id, setup) => {
+    if (Mods.has(id)) MC.code(id, setup);
+  };
+  try {
+    // ---- 1) 信息 HUD（辅助）：F9 开关，显示坐标 / 朝向 / 时间 / 附近生物 ----
+    register('tm_info_hud', api => {
+      let on = false;
+      const dirs = ['南', '西南', '西', '西北', '北', '东北', '东', '东南'];
+      api.key('tm_hud', '信息 HUD（开关）', 'F9', () => {
+        on = !on;
+        api.store.hud = on;
+        api.message(on ? '信息 HUD：开' : '信息 HUD：关', '#55FF55');
+      });
+      api.on('worldLoad', () => {
+        on = !!api.store.hud;
+      });
+      api.on('hud', h => {
+        if (!on) return;
+        const p = api.player;
+        const d = dirs[(Math.round(((p.yaw % 360) + 360) % 360 / 45)) % 8];
+        const t = api.world.time;
+        const hh = ((Math.floor(t / 1000) + 6) % 24 + 24) % 24;
+        const mm = Math.floor((t % 1000) / 1000 * 60);
+        let mobs = 0;
+        try {
+          mobs = api.world.entities(p.x, p.y, p.z, 24).filter(e => e.type !== 'player').length;
+        } catch (e) {}
+        const lines = [
+          `XYZ ${p.x.toFixed(1)} / ${p.y.toFixed(1)} / ${p.z.toFixed(1)}`,
+          `朝向 ${d}　时间 ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+          `附近生物 ${mobs}　生命 ${Math.round(p.health)}/${Math.round(p.maxHealth)}`
+        ];
+        h.ctx.save();
+        h.ctx.globalAlpha = 0.85;
+        h.ctx.fillStyle = 'rgba(0,0,0,0.45)';
+        h.ctx.fillRect(2, h.height - 46, 132, 44);
+        h.ctx.restore();
+        lines.forEach((s, i) => h.text(s, 6, h.height - 42 + i * 12, '#E6EDF3'));
+      });
+    });
+
+    // ---- 2) 夜视（辅助）：F10 开关，一直保持夜视效果 ----
+    register('tm_night_vision', api => {
+      let on = false;
+      api.on('worldLoad', () => {
+        on = !!api.store.nv;
+      });
+      api.key('tm_nv', '常亮夜视（开关）', 'F10', () => {
+        on = !on;
+        api.store.nv = on;
+        api.message(on ? '常亮夜视：开' : '常亮夜视：关', '#55FF55');
+        if (!on) {
+          try {
+            api.run('/effect clear @s night_vision');
+          } catch (e) {}
+        }
+      });
+      api.every(80, () => {
+        if (!on) return;
+        api.player.addEffect('night_vision', 12, 1);
+      });
+    });
+
+    // ---- 3) 水下呼吸（辅助）：在水里自动续上 ----
+    register('tm_water_breath', api => {
+      let t = 0;
+      api.every(40, () => {
+        const p = api.player;
+        // 脚上方 1 格是水，基本就是整个人在水里
+        if (api.world.getBlock(p.x, p.y + 1, p.z) !== 'water') return;
+        api.player.addEffect('water_breathing', 8, 1);
+        if (++t % 15 === 0) api.message('水下呼吸已续上（模组：水下呼吸）', '#7FD4FF');
+      });
+    });
+
+    // ---- 4) 吸血（玩法）：击杀生物回血 ----
+    register('tm_lifesteal', api => {
+      api.on('entityDeath', e => {
+        if (!e.byPlayer || !e.entity) return;
+        const p = api.player;
+        if (p.health <= 0) return;
+        p.health = Math.min(p.maxHealth, p.health + 2);
+        try {
+          api.world.particle('heart', p.x, p.y + 1, p.z, 4);
+        } catch (err) {}
+      });
+    });
+
+    // ---- 5) 幸运矿工（玩法）：挖矿石有概率多掉一份对应材料 ----
+    register('tm_lucky_ore', api => {
+      // 矿石 -> 它掉的材料（引擎里没有的物品名会被跳过，不会报错）
+      const DROP = {
+        coal_ore: ['coal', 1],
+        deepslate_coal_ore: ['coal', 1],
+        iron_ore: ['raw_iron', 1],
+        deepslate_iron_ore: ['raw_iron', 1],
+        copper_ore: ['raw_copper', 1],
+        deepslate_copper_ore: ['raw_copper', 1],
+        gold_ore: ['raw_gold', 1],
+        deepslate_gold_ore: ['raw_gold', 1],
+        redstone_ore: ['redstone', 4],
+        deepslate_redstone_ore: ['redstone', 4],
+        lapis_ore: ['lapis_lazuli', 4],
+        deepslate_lapis_ore: ['lapis_lazuli', 4],
+        diamond_ore: ['diamond', 1],
+        deepslate_diamond_ore: ['diamond', 1],
+        emerald_ore: ['emerald', 1],
+        deepslate_emerald_ore: ['emerald', 1],
+        nether_quartz_ore: ['quartz', 1],
+        nether_gold_ore: ['gold_nugget', 3]
+      };
+      api.on('blockBroken', e => {
+        const d = DROP[e.block];
+        if (!d) return;
+        if (Math.random() > 0.2) return;
+        try {
+          api.world.dropItem(e.x + 0.5, e.y + 0.5, e.z + 0.5, d[0], d[1]);
+          api.world.particle('happy_villager', e.x + 0.5, e.y + 1, e.z + 0.5, 3);
+        } catch (err) {}
+      });
+    });
+
+    // ---- 6) 精英掉落（玩法）：打死生物有小概率掉好东西 ----
+    register('tm_elite_drop', api => {
+      api.on('entityDeath', e => {
+        if (!e.byPlayer || !e.entity) return;
+        if (Math.random() > 0.08) return;
+        const pick = Math.random() < 0.75 ? ['gold_ingot', 1] : ['diamond', 1];
+        try {
+          api.world.dropItem(e.entity.x, e.entity.y + 0.5, e.entity.z, pick[0], pick[1]);
+          api.world.particle('crit', e.entity.x, e.entity.y + 0.6, e.entity.z, 6);
+        } catch (err) {}
+      });
+    });
+
+    // ---- 7) 缓降（玩法）：F7 给自己一段缓降，落地不摔伤 ----
+    register('tm_slow_fall', api => {
+      let cd = 0;
+      api.key('tm_sf', '缓降（8 秒）', 'F7', () => {
+        const now = Date.now();
+        if (now < cd) {
+          api.message('缓降还在冷却（' + Math.ceil((cd - now) / 1000) + ' 秒）', '#FFAA00');
+          return;
+        }
+        cd = now + 30000;
+        api.player.addEffect('slow_falling', 8, 1);
+        api.message('缓降 8 秒（冷却 30 秒）', '#7FD4FF');
+      });
+    });
+
+    // ---- 一张清单：聊天里 /tmmods 看得到，也可以从模组界面打开 ----
+    if (active.length) MC.code('tm_mods_help', api => {
+      api.command('tmmods', { description: '列出这一版自带的玩法模组', usage: '/tmmods' }, () => {
+        api.menu({
+          title: '自带的玩法模组',
+          lines: active.map(m => m.name + ' · ' + m.brief),
+          buttons: [{ label: '知道了', onClick: () => api.closeMenu() }]
+        });
+      });
+    });
+  } catch (e) {
+    // 模组接口没有（比如被裁剪过的包）：安静地跳过，不影响游戏
+    try {
+      console.warn('[内置模组] 没能装上：', e && e.message);
+    } catch (x) {}
+  }
+})();

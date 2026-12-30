@@ -1,0 +1,23 @@
+{
+  "name": "mc-web",
+  "version": "2.0.0",
+  "description": "MC 网页沙盒（GPL-3.0）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "build": "python build_payload.py && python pack_for_toy.py && python pages/prepare.py",
+    "dev": "node server.js --dev"
+  },
+  "keywords": [
+    "minecraft",
+    "webgl",
+    "voxel",
+    "game",
+    "webrtc"
+  ],
+  "author": "",
+  "license": "GPL-3.0",
+  "dependencies": {
+    "ws": "^8.23.4"
+  }
+}

@@ -34,25 +34,15 @@
 </script>
 
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<script>
-/* 横屏判定以实际宽高为准，平板 4:3 横屏不会被误判成竖屏 */
-(function () {
-  function fixOrient() {
-    try { document.documentElement.classList.toggle('is-portrait', window.innerHeight > window.innerWidth); } catch (e) {}
-  }
-  fixOrient();
-  window.addEventListener('resize', fixOrient);
-  window.addEventListener('orientationchange', function () { setTimeout(fixOrient, 120); });
-})();
-</script>
+
 <meta name="theme-color" content="#211d18">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>MC</title>
 <style>
-  html,body{height:100%;margin:0}
+  html,body{min-height:100%;margin:0}
   body{background:#211d18;color:#f3f2ee;font-family:"Microsoft YaHei","PingFang SC",sans-serif}
-  #app,#rotate{min-height:100%;padding:20px;box-sizing:border-box;align-content:center;text-align:center}
-  #app{width:min(100%,480px);margin:auto}
+  #app{width:min(100%,480px);min-height:100vh;min-height:100dvh;margin:auto;box-sizing:border-box;align-content:center;text-align:center;
+    padding:max(20px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
   h1{margin:0 0 24px;font-size:clamp(28px,8vw,48px);letter-spacing:.1em}
   .phaseRow{display:flex;align-items:baseline;justify-content:space-between;gap:12px;font-size:14px}
   #pct{font-variant-numeric:tabular-nums}
@@ -62,10 +52,8 @@
   #err{display:none;margin-top:16px;color:#ffd0bf}
   #errMsg{overflow-wrap:anywhere}
   #retry{padding:7px 20px;border:1px solid #a8a39a;background:#4b473f;color:#fff;font:inherit;cursor:pointer}
-  #rotate{display:none}
-  html.is-portrait #rotate{display:grid;place-content:center;gap:8px}
-  html.is-portrait #app{display:none}
-  #rotate p{margin:0;color:#c6c2b8}
+  #orientationHint{display:none;font-size:12px;color:#c6c2b8;margin:16px 0 0}
+  @media (orientation:portrait) { #orientationHint{display:block} }
 </style>
 </head>
 <body>
@@ -77,13 +65,13 @@
   </div>
   <div id="meter" class="meter" role="progressbar" aria-label="加载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="fill"></i></div>
   <p id="slow" hidden>网络有点慢，仍在继续加载…</p>
+  <p id="orientationHint">资源正在加载，可随时横屏；进入后自动适配屏幕。</p>
   <div id="err" role="alert">
     <h2>加载失败</h2>
     <p id="errMsg"></p>
     <button id="retry" type="button">重试</button>
   </div>
 </main>
-<div id="rotate"><b>请把设备横过来</b><p>MC 使用横屏布局</p></div>
 <noscript>需要启用 JavaScript 才能加载 MC。</noscript>
 <script>
 (function () {
@@ -128,9 +116,83 @@
     return out;
   }
 
-  // 手机上尽量横屏（浏览器允许时）；不支持就保持竖屏，不影响加载
+  // Pages 注入内容版本；Toy / 离线包保留原加载方式。
+  var release = /* MC_PAGES_RELEASE */ null;
+  var coreCacheName = 'mc-game-payload-v1';
+  function validRelease(r) {
+    return r && r.schema === 1 && /^[0-9a-f]{64}$/.test(r.sha256) &&
+      Number.isSafeInteger(r.bytes) && r.bytes > 0 && r.bytes <= 100 * 1048576 &&
+      r.url === 'payload.bin?v=' + r.sha256.slice(0, 32);
+  }
+  async function verifyRelease(buf, r) {
+    if (buf.byteLength !== r.bytes) return false;
+    try {
+      if (!window.crypto || !crypto.subtle) return null;
+      var digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
+      return Array.from(digest, function (b) { return b.toString(16).padStart(2, '0'); }).join('') === r.sha256;
+    } catch (e) { return null; }
+  }
+  async function readCore(res, size) {
+    if (!res.ok) throw new Error('下载失败（HTTP ' + res.status + '）');
+    var parts = [], got = 0, total = size || Number(res.headers.get('Content-Length')) || 0;
+    if (res.body && res.body.getReader) {
+      var reader = res.body.getReader();
+      while (true) {
+        var step = await reader.read();
+        if (step.done) break;
+        parts.push(step.value);
+        got += step.value.length;
+        setPct(total ? Math.min(68, got / total * 68) : Math.min(58, 10 + Math.log(1 + got / 1048576) * 11));
+        setPhase('正在下载资源 · ' + kb(got) + (total ? ' / ' + kb(total) : ''));
+      }
+      return join(parts);
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  }
+  async function currentRelease() {
+    try {
+      var res = await fetch('payload-release.json', { cache: 'no-store' });
+      if (res.ok) { var r = await res.json(); if (validRelease(r)) return r; }
+    } catch (e) {}
+    return null;
+  }
+  async function loadRelease(r, retried) {
+    var cache = null, key = new URL(r.url, location.href).href, buf, checked;
+    try {
+      if (window.caches) cache = await caches.open(coreCacheName);
+      if (cache) {
+        var saved = await cache.match(key);
+        if (saved) {
+          setPhase('正在读取本地游戏资源…');
+          buf = new Uint8Array(await saved.arrayBuffer());
+          if ((await verifyRelease(buf, r)) === true) { setPct(68); return buf; }
+          await cache.delete(key);
+        }
+      }
+    } catch (e) { cache = null; }
+    setPhase('正在下载资源');
+    buf = await readCore(await fetch(r.url, { cache: retried ? 'reload' : 'default' }), r.bytes);
+    checked = await verifyRelease(buf, r);
+    if (checked === false) {
+      // 如果旧加载器与刚发布的文件瞬时错配，取最新清单再试一次；不要把错版本写进缓存。
+      if (!retried) return loadRelease((await currentRelease()) || r, true);
+      throw new Error('资源版本校验失败，请刷新页面重试。');
+    }
+    if (cache && checked === true) {
+      try {
+        await cache.put(key, new Response(buf, { headers: { 'Content-Type': 'application/octet-stream' } }));
+        // 仅清理 MC 自己的核心资源缓存；保留当前与一个旧版本，不影响世界存档。
+        var others = (await cache.keys()).filter(function (req) { return req.url !== key; });
+        for (var i = 0; i < others.length - 1; i++) await cache.delete(others[i]);
+      } catch (e) {} // iOS 空间、无痕等不支持写缓存时仍然正常启动
+    }
+    setPct(68);
+    return buf;
+  }
+
+  // 网页版按实际窗口自动布局，不要求用户先旋转或申请系统全屏；保留旧离线包的启动行为。
   try {
-    if (screen.orientation && screen.orientation.lock) {
+    if (!validRelease(release) && screen.orientation && screen.orientation.lock) {
       screen.orientation.lock('landscape').catch(function () {});
     }
   } catch (e) {}
@@ -142,7 +204,11 @@
     }
     try {
       setPhase('正在下载资源');
-      // 可选分包清单（Cloudflare Pages 单文件 ≤25MB 时把 payload.bin 拆成多份）；没有清单就直接下 payload.bin
+      var buf;
+      if (validRelease(release)) {
+        buf = await loadRelease(release, false);
+      } else {
+      // Toy / 离线包仍可使用分包清单；没有清单就直接下完整 payload.bin。
       var partNames = ['payload.bin?v=mc3'];
       try {
         var mr = await fetch('payload-parts.json?v=mc1', { cache: 'no-store' });
@@ -178,8 +244,9 @@
         }
       }
 
-      var buf = join(parts);
+      buf = join(parts);
       parts = null;
+      }
 
       if (buf.length > 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
         setPhase('正在解压资源…');

@@ -30,6 +30,9 @@ const Stage = {
     el.id = 'stage';
     el.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;overflow:hidden';
     document.body.insertBefore(el, document.body.firstChild);
+    const probe = this.safeProbe = document.createElement('div');
+    probe.style.cssText = 'position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;width:0;height:0;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)';
+    document.body.appendChild(probe);
     for (const id of ['mc-bg', 'gl', 'ui', 'textinput']) {
       const c = document.getElementById(id);
       if (c) el.appendChild(c);
@@ -37,27 +40,27 @@ const Stage = {
     // (once a frame however many come: an on-screen keyboard sliding up sends a resize for each step of it, and each
     // was a new size for both canvases and a layout - 11-07, iPhones in the Bilibili app: "一打开输入法就闪白")
     // (the next frame, or 120 ms on if frames don't come - a web view drawing nothing for the moment)
-    addEventListener('resize', () => {
+    const queue = () => {
       if (this.pend) return;
       this.pend = true;
       const run = () => {
         if (!this.pend) return;
         this.pend = false;
-        this.sync(true);
+        this.sync(false);
       };
       requestAnimationFrame(run);
       setTimeout(run, 120);
-    });
+    };
+    addEventListener('resize', queue);
     // (the 3D canvas keeps its size while a field is typed in on an Apple device - Renderer.resize below: the size it
     // missed, once the keyboard is gone)
     const inp = document.getElementById('textinput');
     if (inp) inp.addEventListener('blur', () => setTimeout(() => this.sync(true), 50));
     // 手机小窗/切后台再回来/退出横屏游戏重进：resize 可能晚到、尺寸也可能连续几步才稳定，多补几次重量
     const kick = () => {
-      this.sync(true);
-      setTimeout(() => this.sync(true), 80);
-      setTimeout(() => this.sync(true), 250);
-      setTimeout(() => this.sync(true), 600);
+      queue();
+      clearTimeout(this.settleTimer);
+      this.settleTimer = setTimeout(queue, 200);
     };
     addEventListener('orientationchange', kick);
     addEventListener('pageshow', kick);
@@ -74,17 +77,25 @@ const Stage = {
     setInterval(() => { if (!document.hidden) this.sync(false); }, 250);
     this.update();
   },
-  // 当前真实视口（布局视口）的 CSS 尺寸：documentElement 比 window.innerWidth/innerHeight 更可靠，
-  // 小窗恢复、退出横屏游戏重进竖屏时 innerWidth/innerHeight 有时会慢半拍或停在旧方向
+  // Use the visible viewport (not the area behind a mobile toolbar). Do not resize/rotate the GL stage
+  // for the on-screen keyboard: keep its last stable geometry until that field blurs.
   vp() {
-    let w = 0, h = 0;
-    try {
-      const de = document.documentElement;
-      w = de && de.clientWidth || 0;
-      h = de && de.clientHeight || 0;
-    } catch (e) {}
-    if (!(w > 1 && h > 1)) { w = window.innerWidth || 1; h = window.innerHeight || 1; }
-    return [Math.round(w), Math.round(h)];
+    const de = document.documentElement, vv = window.visualViewport;
+    let w = de?.clientWidth || innerWidth || 1, h = de?.clientHeight || innerHeight || 1, x = 0, y = 0;
+    if (vv && Math.abs((vv.scale || 1) - 1) < 0.05 && vv.width > 1 && vv.height > 1) {
+      w = vv.width; h = vv.height;
+      x = Math.max(0, vv.offsetLeft || 0); y = Math.max(0, vv.offsetTop || 0);
+    }
+    const v = [Math.round(w), Math.round(h), Math.round(x), Math.round(y)];
+    const a = document.activeElement, keyboard = TouchDevice.defaultOn && a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA');
+    if (keyboard && this._stableVp && Math.abs(v[0] - this._stableVp[0]) < 3 && v[1] < this._stableVp[1] - 60) return this._stableVp.slice();
+    if (!keyboard) this._stableVp = v.slice();
+    return v;
+  },
+  measureInsets() {
+    const p = this.safeProbe ? getComputedStyle(this.safeProbe) : null;
+    const read = k => p ? Math.max(0, parseFloat(p[k]) || 0) : 0;
+    return { top: read('paddingTop'), right: read('paddingRight'), bottom: read('paddingBottom'), left: read('paddingLeft') };
   },
   want(vw, vh) {
     const g = typeof game !== 'undefined' && game;
@@ -94,49 +105,27 @@ const Stage = {
   // 舞台的尺寸/方向是否和当前视口不一致（或强制）时重排；相同尺寸不重复动 canvas，避免闪烁
   sync(force) {
     if (!this.el) return;
-    const v = this.vp(), vw = v[0], vh = v[1], rot = this.want(vw, vh);
-    const key = vw + 'x' + vh + (rot ? 'r' : 'n');
-    // 旋转模式下舞台是显式像素尺寸，必须和视口完全一致；未旋转时宽高 100% 跟随布局，不再比对像素避免无谓重排
+    const v = this.vp(), vw = v[0], vh = v[1], rot = this.want(vw, vh), I = this.measureInsets();
+    const key = v.join(':') + (rot ? 'r' : 'n') + ':' + Object.values(I).join(':');
     const cw = this.el.clientWidth, ch = this.el.clientHeight;
-    const bad = rot ? (Math.abs(cw - vh) > 2 || Math.abs(ch - vw) > 2) : false;
+    const bad = Math.abs(cw - (rot ? vh : vw)) > 2 || Math.abs(ch - (rot ? vw : vh)) > 2;
     if (!force && this._vpKey === key && this.rot === rot && !bad) return;
-    this.update();
+    this.update(v, I);
   },
-  update() {
+  update(v = this.vp(), I = this.measureInsets()) {
     if (!this.el) return;
-    const v = this.vp(), vw = v[0], vh = v[1];
-    const rot = this.want(vw, vh),
-      s = this.el.style,
-      I = this.inset;
-    this._vpKey = vw + 'x' + vh + (rot ? 'r' : 'n');
-    if (rot) {
-      s.left = '0px';
-      s.top = '0px';
-      s.width = vh + 'px';
-      s.height = vw + 'px';
-      s.transformOrigin = '0 0';
-      s.transform = `translateX(${vw}px) rotate(90deg)`;
-    } else {
-      // (the whole screen: the safe area - the Toy capsule, a notch - only keeps the controls and the HUD clear,
-      // UI.safe; leaving it all black put a long black bar along the top)
-      s.transform = '';
-      s.left = '0px';
-      s.top = '0px';
-      s.width = '100%';
-      s.height = '100%';
-    }
-    const was = this.rot;
+    const [vw, vh, x, y] = v, rot = this.want(vw, vh), s = this.el.style;
+    this._vpKey = v.join(':') + (rot ? 'r' : 'n') + ':' + Object.values(I).join(':');
+    this.inset = I;
+    s.left = x + 'px'; s.top = y + 'px';
+    s.width = (rot ? vh : vw) + 'px'; s.height = (rot ? vw : vh) + 'px';
+    s.transformOrigin = '0 0';
+    s.transform = rot ? `translateX(${vw}px) rotate(90deg)` : '';
     this.rot = rot;
     const g = typeof game !== 'undefined' && game;
     if (g && g.renderer) g.resize();
-    // 尺寸/方向变了：界面与触摸控件按新尺寸重排（退出回来、旋转、工具栏收起都会走到这里）
-    try {
-      if (g && g.ui && g.ui.resize) g.ui.resize();
-    } catch (e) {}
-    try {
-      if (g && g.touch && g.touch.layout) g.touch.L = g.touch.layout();
-    } catch (e) {}
-    void was;
+    else if (g?.ui?.resize) g.ui.resize();
+    try { const tc = g?.ui?.touch; if (tc?.layout) tc.L = tc.layout(); } catch (e) {}
   },
   w() {
     const w = this.el ? this.el.clientWidth : 0;
@@ -162,8 +151,9 @@ const Stage = {
         const lx = (cx - r.left),
           ly = (cy - r.top);
         if (this.rot) {
-          // translateX(vw) rotate(90deg)：页面上的 (lx, ly) 还原到舞台 (sx, sy)
-          return [(lx) / kx, (this.vp()[1] - ly) / ky];
+          // translateX(vw) rotate(90deg): stage (sx,sy) -> visible (vw-sy,sx).
+          // Invert the actual rectangle including CSS/browser scaling and viewport offset.
+          return [ly / ky, T - lx / kx];
         }
         return [lx / kx, ly / ky];
       }
@@ -171,11 +161,11 @@ const Stage = {
     return this.rot ? [cy, this.vp()[0] - cx] : [cx, cy];
   }
 };
-// the safe area in interface pixels (none while the page is turned by CSS: the turned stage is all safe)
+// Safe areas rotate with the stage: physical right becomes the stage's top.
 UI.prototype.safe = function () {
-  const I = Stage.inset,
+  const raw = Stage.inset, I = Stage.rot && raw ? { top: raw.right, right: raw.bottom, bottom: raw.left, left: raw.top } : raw,
     k = this.dpr / this.scale;
-  if (Stage.rot || !I) return {
+  if (!I) return {
     t: 0,
     l: 0,
     r: 0,
@@ -239,7 +229,8 @@ Renderer.prototype.resize = function () {
   }
 };
 UI.prototype.resize = function () {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  // Keep the menu's 320x240 logical minimum on narrow desktop windows/small mobile views.
+  const dpr = Math.max(Math.min(window.devicePixelRatio || 1, 2), Math.min(3, 320 / Math.max(1, Stage.w())), Math.min(3, 240 / Math.max(1, Stage.h())));
   // (only a new size is set: setting the same one still made the canvas over - a resize event that changed nothing)
   const cw = Math.floor(Stage.w() * dpr),
     ch = Math.floor(Stage.h() * dpr);

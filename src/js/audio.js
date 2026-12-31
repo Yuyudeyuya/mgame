@@ -603,14 +603,17 @@ Object.assign(Sound, {
     if (this.pending.has(name)) return this.pending.get(name);
     if (!window.SOUNDS || !this.ctx) return Promise.resolve(null);
     let data;
-    if (SOUNDS.files) {
-      const b64 = SOUNDS.files[name];
-      if (!b64) return Promise.resolve(null);
+    const b64 = SOUNDS.files && SOUNDS.files[name], inline = typeof b64 === 'string' && !!b64;
+    if (inline) {
       const bin = atob(b64),
         arr = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
       data = Promise.resolve(arr.buffer);
-    } else data = fetch('sounds/sfx/' + name + this.ext).then(r => r.ok ? r.arrayBuffer() : null);
+    } else if (!SOUNDS.files || SOUNDS.external === true) {
+      // Pages keeps frequent sounds inline and serves the rest of this same pack on demand.
+      // The fully-inlined Toy/offline build stays unchanged.
+      data = fetch('sounds/sfx/' + name + this.ext).then(r => r.ok ? r.arrayBuffer() : null);
+    } else return Promise.resolve(null);
     const dec = ab => ab && new Promise(res => this.ctx.decodeAudioData(ab, res, () => res(null)));
     let came = false;
     const p = data.then(ab => {
@@ -619,7 +622,7 @@ Object.assign(Sound, {
     }).catch(() => null)
     // a file that came but would not decode: this browser can't read that kind, the other kind from now on
     .then(buf => {
-      if (buf || !came || SOUNDS.files || this.switched) return buf;
+      if (buf || !came || inline || SOUNDS.external === true || this.switched) return buf;
       this.switched = true;
       this.ext = this.ext === '.m4a' ? '.ogg' : '.m4a';
       return fetch('sounds/sfx/' + name + this.ext).then(r => r.ok ? r.arrayBuffer() : null).then(dec).catch(() => null);

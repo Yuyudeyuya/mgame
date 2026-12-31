@@ -932,6 +932,8 @@ class LocalHost {
       name: m.name,
       seed: m.seed,
       gen: m.gen,
+      // The room is a live session, not a legacy saved world. Send its actual loaded mods, including an explicit empty list.
+      mods: typeof Mods !== 'undefined' && Array.isArray(Mods.active) ? Mods.active.slice() : [],
       flat: !!m.flat,
       flatClassic: !!m.flatClassic,
       structures: m.structures !== false,
@@ -1696,6 +1698,15 @@ class LocalGuest {
   async onWelcome(m) {
     const g = this.g,
       id = 'p2p~' + this.code;
+    // A legacy room without this field is vanilla; do not infer the old offline save's bundled mods.
+    const mods = m.mods === undefined ? [] : m.mods;
+    if (!Array.isArray(mods) || mods.length > 256 || mods.some(id => typeof id !== 'string' || !/^[a-z0-9_]{1,32}$/.test(id))) {
+      throw new Error('房主发送了无效的模组列表');
+    }
+    // Reloading this temporary world ID would lose the live peer connection and the in-memory metadata.
+    if (typeof Mods !== 'undefined' ? !Mods.same(mods, Mods.active) : mods.length !== 0) {
+      throw new Error('房间和当前游戏的模组不一致，请先加载相同模组，或请房主使用无模组世界');
+    }
     this.players = Array.isArray(m.players) ? m.players.slice() : [];
     const startDim = ['overworld', 'nether', 'end'].includes(m.dim) ? m.dim : 'overworld';
     const dims = {
@@ -1709,6 +1720,7 @@ class LocalGuest {
       name: m.name + '（本地房间）',
       seed: String(m.seed),
       gen: m.gen || 2,
+      mods: [...new Set(mods)],
       mode: m.mode,
       flat: !!m.flat,
       ...(m.flatClassic ? { flatClassic: true } : {}),

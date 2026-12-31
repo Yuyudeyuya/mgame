@@ -217,15 +217,19 @@ const Skins = (() => {
           try {
             const params = new URLSearchParams({ name: playerId });
             const endpoint = '/api/skin?' + params;
-            const options = { signal: AbortSignal.timeout(15000) };
-            let response = await fetch(endpoint, options);
+            const backend = RoomService.base();
+            const request = url => fetch(url, { signal: AbortSignal.timeout(15000) }).catch(error => {
+              throw new Error(error.name === 'TimeoutError' ? '皮肤查询服务器响应超时' : '连不上皮肤查询服务器');
+            });
+            let response = await request(backend + endpoint);
             let result = await response.json().catch(() => null);
             // 静态本地预览也可以搭配独立运行的默认开发服务。
             const loopback = location.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(location.hostname);
-            if (loopback && location.port !== '8780' && response.status === 404 && !result) {
-              response = await fetch('http://127.0.0.1:8780' + endpoint, options);
+            if (!backend && loopback && location.port !== '8780' && response.status === 404 && !result) {
+              response = await request('http://127.0.0.1:8780' + endpoint);
               result = await response.json().catch(() => null);
             }
+            if (!backend && response.status === 404 && !result) throw new Error('还没有配置皮肤查询服务器');
             if (!response.ok || !result?.png) {
               throw new Error(result?.error || '皮肤查询服务不可用');
             }

@@ -1,8 +1,21 @@
 'use strict';
 
-// 留空时只使用本地功能。联机调试可通过 ?rooms=http://127.0.0.1:8780 指定自己的服务。
+// Pages 构建可以注入后端地址。调试时可以用 ?rooms= 临时指定地址。
 window.NET_CONFIG = {
-  rooms: '',
+  rooms: /* MC_BACKEND_URL */ '',
   p2p: '',
   share: ''
 };
+
+function gameServerUrl(value) {
+  if (!value) return '';
+  try {
+    const url = new URL(value);
+    const httpAllowed = url.protocol === 'http:' && location.protocol === 'http:';
+    if (url.protocol !== 'https:' && !httpAllowed) return '';
+    if (url.username || url.password || url.search || url.hash) return '';
+    return url.href.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}

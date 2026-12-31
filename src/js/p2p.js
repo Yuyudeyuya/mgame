@@ -17,13 +17,14 @@ const P2P_MAX = 4;
 // 联机信令单独一个地址：NET_CONFIG.p2p（自建服务器），没配就用房间服务的地址
 const p2pBase = () => {
   const q = new URLSearchParams(location.search).get('rooms');
-  const own = q || (window.NET_CONFIG && (NET_CONFIG.p2p || NET_CONFIG.roomsP2P)) || '';
-  if (own) return String(own).replace(/\/+$/, '');
-  // 在 localhost 上测试时 RoomService.base() 返回空：照样回退到本机
-  const b = RoomService.base();
-  return b || (location.protocol === 'https:' ? 'https://' : 'http://') + location.hostname;
+  const own = q || window.NET_CONFIG?.p2p || window.NET_CONFIG?.roomsP2P;
+  return own ? gameServerUrl(own) : RoomService.base();
 };
-const p2pUrl = () => p2pBase().replace(/^http/, 'ws') + '/p2p';
+const p2pUrl = () => {
+  const base = p2pBase();
+  if (!base) throw new Error('还没有配置游戏服务器');
+  return base.replace(/^http/, 'ws') + '/p2p';
+};
 const p2pBlocks = {
   applying: 0
 };
@@ -2559,7 +2560,7 @@ class LocalRoomScreen extends FormScreen {
       this.say('邀请码要 6–12 位英文字母或数字', true);
       return;
     }
-    if (!RoomService.base()) {
+    if (!p2pBase()) {
       this.say('还没有配置游戏服务器', true);
       return;
     }
@@ -2718,6 +2719,7 @@ class TinyRoomsScreen extends FormScreen {
   async load() {
     this.loading = true;
     try {
+      if (!RoomService.base()) throw new Error('还没有配置游戏服务器');
       const r = await RoomService.api('/api/public');
       this.list = (typeof window.__tmcExtRooms === 'function' ? window.__tmcExtRooms() : []).concat(r.rooms || []);
     } catch (e) {

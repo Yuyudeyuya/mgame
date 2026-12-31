@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+from urllib.parse import urlsplit
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(BASE, "src")
@@ -70,7 +71,24 @@ def read_source(rel):
     if rel in DISABLED_WEB_SCRIPTS:
         return ""
     with open(os.path.join(SRC, rel), encoding="utf-8") as source:
-        return source.read().rstrip("\n")
+        text = source.read().rstrip("\n")
+    if rel == "js/netconfig.js":
+        backend = os.environ.get("MC_BACKEND_URL", "").strip().rstrip("/")
+        if backend:
+            try:
+                url = urlsplit(backend)
+                valid = (url.scheme == "https" and url.hostname and not url.username and not url.password
+                         and not url.query and not url.fragment and (url.port is None or url.port > 0)
+                         and not re.search(r"[\s<>\\]", backend))
+            except ValueError:
+                valid = False
+            if not valid:
+                sys.exit("MC_BACKEND_URL 必须是有效的 HTTPS 服务地址")
+            marker = "/* MC_BACKEND_URL */ ''"
+            if text.count(marker) != 1:
+                sys.exit("找不到联机和皮肤服务地址的构建入口")
+            text = text.replace(marker, json.dumps(backend))
+    return text
 
 
 def in_base64(text, start, end, min_len=120):

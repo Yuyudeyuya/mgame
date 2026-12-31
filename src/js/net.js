@@ -2359,7 +2359,7 @@ const RoomService = {
     // otherwise: it refuses those pages anyway, and each refusal counted against the developer's address until it
     // was banned (2026-11-03)
     if (!q && /^(localhost|127\.|\[::1\])|\.(localhost|test)$/.test(location.hostname)) return '';
-    return String(q || window.NET_CONFIG && NET_CONFIG.rooms || '').replace(/\/+$/, '');
+    return gameServerUrl(q || window.NET_CONFIG?.rooms);
   },
   ws() {
     return this.base().replace(/^http/, 'ws') + '/ws';

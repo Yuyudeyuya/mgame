@@ -26,6 +26,8 @@ jobs:
 
       # 生成 payload_pkg.zip（含 index.html + payload.bin + 音效内联）
       - name: Build
+        env:
+          MC_BACKEND_URL: ${{ vars.MC_BACKEND_URL }}
         run: |
           python3 build_payload.py
           python3 pack_for_toy.py

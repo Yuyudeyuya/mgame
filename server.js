@@ -30,6 +30,8 @@ const { WebSocketServer } = require('ws');
 
 // ============================ 配置 ============================
 const servePreview = process.argv.includes('--dev');
+const publicGameApi = process.env.MC_PUBLIC_API === '1';
+const publicGameRoutes = new Set(['/api/health', '/api/skin', '/api/public', '/api/p2p/has', '/api/capacity']);
 const CONFIG = {
   // 监听端口（云flare 隧道 / 反向代理把域名指到这个端口）
   port: Number(process.env.PORT || (servePreview ? 8000 : 8780)),
@@ -295,7 +297,7 @@ function cloudInit() {
     log('云存档目录建不起来：', e.message);
   }
 }
-cloudInit();
+if (!publicGameApi) cloudInit();
 
 // 身份：客户端把 token 放在 JSON 的 _t 里，或者二进制体的开头 "OPMCT" + token
 // 离线账户的 token 是 "off:<玩家名>"，所以同一个名字在任何设备上都是同一份云存档
@@ -788,7 +790,9 @@ function modsStoreList() {
 }
 
 let mcBridge = null;
-try { mcBridge = require('./mcbridge.js'); } catch (e) { console.warn('[mcbridge] 未启用：' + (e && e.message || e)); }
+if (!publicGameApi) {
+  try { mcBridge = require('./mcbridge.js'); } catch (e) { console.warn('[mcbridge] 未启用：' + (e && e.message || e)); }
+}
 
 const server = http.createServer(async (req, res) => {
   let url;
@@ -802,6 +806,10 @@ const server = http.createServer(async (req, res) => {
   // 旧版隧道地址保留兼容入口。
   if (url.pathname === LEGACY_TUNNEL_PREFIX) url.pathname = '/';
   else if (url.pathname.startsWith(LEGACY_TUNNEL_PREFIX + '/')) url.pathname = url.pathname.slice(LEGACY_TUNNEL_PREFIX.length);
+  const p = url.pathname.replace(/\/+$/, '');
+  if (publicGameApi && (!publicGameRoutes.has(p) || !['GET', 'HEAD', 'OPTIONS'].includes(req.method))) {
+    return json(res, 404, { error: 'not found' });
+  }
   if (url.pathname === '/mc') {
     res.writeHead(308, { Location: '/mc/' + url.search }).end();
     return;
@@ -816,8 +824,6 @@ const server = http.createServer(async (req, res) => {
     res.end();
     return;
   }
-  const p = url.pathname.replace(/\/+$/, '');
-
   // ---- 原版 Minecraft Java 服务器网关（mineflayer 代理：状态查询 / 进服） ----
   // ---- 原版 Java 服务器网关：HTTP 长轮询会话（主用，走和 /api 一样的 HTTPS，绕开某些网络下 WebSocket 握手卡住的问题） ----
   if (p === '/api/mc/session' && req.method === 'POST') {
@@ -1160,7 +1166,7 @@ server.listen(CONFIG.port, CONFIG.host, () => {
   log(`MC 自建服务器已启动：http://${CONFIG.host}:${CONFIG.port}`);
   if (addrs.length) log('本机地址：', addrs.map(a => `http://${a}:${CONFIG.port}`).join('  '));
   log(`房间上限 ${CONFIG.roomLimit}，每间最多 ${CONFIG.roomMax} 人，ICE ${CONFIG.iceServers.length} 个${CONFIG.relayOnly ? '（强制 TURN）' : ''}`);
-  log(`云存档目录 ${CONFIG.cloudDir}，每人 ${(CONFIG.cloudQuota / 1048576).toFixed(0)} MB，${CONFIG.cloudExpireDays} 天没打开自动清除`);
+  if (!publicGameApi) log(`云存档目录 ${CONFIG.cloudDir}，每人 ${(CONFIG.cloudQuota / 1048576).toFixed(0)} MB，${CONFIG.cloudExpireDays} 天没打开自动清除`);
 });
 
 function shutdown(sig) {

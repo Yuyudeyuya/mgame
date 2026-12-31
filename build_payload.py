@@ -62,7 +62,7 @@ MISC_ORDER = [
 
 # 本地调试不打包作者服务。分段标记仍保留，供网页加载器和构建自检使用。
 DISABLED_WEB_SCRIPTS = {
-    "js/checkin.js", "js/cloudsave.js", "js/companion.js", "js/live.js",
+    "js/checkin.js", "js/companion.js", "js/live.js",
     "js/shareholders.js", "js/social.js", "js/toy.js", "js/news.js",
 }
 

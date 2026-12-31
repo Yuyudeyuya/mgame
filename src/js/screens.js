@@ -1021,7 +1021,7 @@ class OptionsScreen extends MenuScreen {
       h: 20,
       label: '联机…',
       enabled: false
-    }, sub(0, '皮肤和装饰…', () => new WardrobeScreen(g, this)), sub(1, '声音…', () => new OptionsListScreen(g, this, '声音选项', 'sound')), sub(2, '视频设置…', () => new OptionsListScreen(g, this, '视频设置', 'video')), sub(3, '控制…', () => new OptionsListScreen(g, this, '按键控制', 'controls')), sub(4, '语言…', null), sub(5, '聊天设置…', null), sub(6, '资源包…', null), sub(7, '辅助功能设置…', () => new OptionsListScreen(g, this, '辅助功能设置', 'access')), sub(8, '设备与性能检测…', () => performanceSetup(g, () => g.ui.open(this))), sub(9, '制作人员名单与致谢…', () => creditsRoll(g, this)), {
+    }, sub(0, '皮肤和装饰…', () => new WardrobeScreen(g, this)), sub(1, '声音…', () => new OptionsListScreen(g, this, '声音选项', 'sound')), sub(2, '视频设置…', () => new OptionsListScreen(g, this, '视频设置', 'video')), sub(3, '控制…', () => new OptionsListScreen(g, this, '按键控制', 'controls')), sub(4, '语言…', null), sub(5, '聊天设置…', null), sub(6, '资源包…', null), sub(7, '辅助功能设置…', () => new OptionsListScreen(g, this, '辅助功能设置', 'access')), sub(8, '设备、按键和性能…', () => performanceSetup(g, () => g.ui.open(this))), sub(9, '制作人员名单与致谢…', () => creditsRoll(g, this)), {
       x: cx - 100,
       y: u.h - 27,
       w: 200,

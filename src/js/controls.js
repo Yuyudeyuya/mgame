@@ -342,7 +342,7 @@ class KeyBindsScreen extends MenuScreen {
       });
     }
     this.rows = rows;
-    this.rowW = 340;
+    this.rowW = Math.min(340, u.w - 8);
     this.rowX = cx - this.rowW / 2;
     this.footer = [{
       x: cx - 155,

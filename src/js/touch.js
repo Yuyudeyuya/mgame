@@ -46,7 +46,7 @@ const touchSizeOf = st => {
 };
 const touchOn = g => {
   var _ref, _g$settings$touch;
-  return (_ref = (_g$settings$touch = g.settings.touch) !== null && _g$settings$touch !== void 0 ? _g$settings$touch : g.touchAuto) !== null && _ref !== void 0 ? _ref : g.settings.touchPick ? g.settings.touchPick === 'phone' : TouchDevice.defaultOn;
+  return (_ref = (_g$settings$touch = g.settings.touch) !== null && _g$settings$touch !== void 0 ? _g$settings$touch : g.touchAuto) !== null && _ref !== void 0 ? _ref : ['pc', 'phone'].includes(g.settings.touchPick) ? g.settings.touchPick === 'phone' : TouchDevice.defaultOn;
 };
 // items whose use is held (eating, drinking, drawing a bow ...): a long press uses them instead of mining
 function touchHoldUse(st) {

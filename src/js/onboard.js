@@ -672,31 +672,27 @@ class FpsTestScreen extends MenuScreen {
 
 class DeviceScreen extends MenuScreen {
   constructor(game, next) {
-    super(game, '你用什么设备玩？');
+    super(game, '屏幕与按键适配');
     this.next = next;
     this.pauses = game.state === 'play' && !game.net;
     this.titleY = 14;
     this.detected = TouchDevice.defaultOn ? 'phone' : 'pc';
-    this.pick = ['pc', 'phone'].includes(game.settings.touchPick) ? game.settings.touchPick : this.detected;
+    this.pick = ['auto', 'pc', 'phone'].includes(game.settings.touchPick) ? game.settings.touchPick : 'auto';
   }
   cards() {
     const u = this.game.ui,
-      w = Math.min(150, Math.floor((u.w - 30) / 2)),
-      h = Math.min(100, u.h - 110),
-      y = Math.floor(u.h / 2 - h / 2) - 4;
+      w = Math.min(120, Math.floor((u.w - 26) / 3)),
+      h = Math.min(85, u.h - 116),
+      y = Math.floor(u.h / 2 - h / 2) - 9;
     return [{
-      id: 'pc',
-      title: '用电脑玩',
-      sub: '键盘 + 鼠标',
-      icon: 'comparator'
+      id: 'auto', title: '自动识别', sub: '键鼠 / 触控切换', icon: 'clock'
     }, {
-      id: 'phone',
-      title: '用手机玩',
-      sub: '触屏操作（平板也选这个）',
-      icon: 'compass'
+      id: 'pc', title: '键盘鼠标', sub: '电脑优先', icon: 'comparator'
+    }, {
+      id: 'phone', title: '触控按钮', sub: '手机 / 平板优先', icon: 'compass'
     }].map((k, i) => ({
       ...k,
-      x: Math.floor(u.w / 2 - (2 * w + 8) / 2) + i * (w + 8),
+      x: Math.floor(u.w / 2 - (3 * w + 12) / 2) + i * (w + 6),
       y,
       w,
       h
@@ -717,29 +713,33 @@ class DeviceScreen extends MenuScreen {
       }
     }));
     this.widgets.push({
-      x: cx - 100,
-      y: u.h - 34,
-      w: 200,
-      h: 20,
-      gold: true,
-      label: () => this.pick === 'phone' ? '继续：设置触控按钮' : '继续',
-      onClick: () => this.go()
+      x: cx - 154, y: u.h - 34, w: 150, h: 20,
+      label: () => this.pick === 'phone' || this.pick === 'auto' && this.detected === 'phone' ? '自定义触控布局' : '自定义键盘鼠标',
+      onClick: () => this.go(true)
+    }, {
+      x: cx + 4, y: u.h - 34, w: 150, h: 20, gold: true,
+      label: '完成 · 保留现有按键', onClick: () => this.go(false)
     });
   }
-  go() {
-    const g = this.game,
-      s = g.settings,
-      phone = this.pick === 'phone';
-    // phone: the buttons on (the option). PC: no buttons to start with, but not switched off - a finger on the screen
-    // still brings them (a phone chosen as PC by mistake, feedback 2026-11-01), the mouse takes them away again
-    if (phone) s.touch = true;else delete s.touch;
+  go(edit = false) {
+    const g = this.game, s = g.settings,
+      phone = this.pick === 'phone' || this.pick === 'auto' && this.detected === 'phone';
+    // Auto uses actual pointer/device detection. Manual choices keep the existing PC/touch behaviour.
+    if (this.pick === 'phone') s.touch = true; else delete s.touch;
     s.touchPick = this.pick;
     g.touchAuto = undefined;
     g.saveSettings();
     g.applySettings && g.applySettings();
+    if (typeof Stage !== 'undefined' && Stage.el) Stage.sync(true);
     const n = this.next;
     this.next = null;
-    if (phone) g.ui.open(new TouchLayoutScreen(g, this, () => n && n()));else n && n();
+    if (!edit) { if (n) n(); return; }
+    if (phone) g.ui.open(new TouchLayoutScreen(g, this, () => n && n()));
+    else {
+      const keys = new KeyBindsScreen(g, this);
+      keys.back = () => { g.saveSettings(); if (n) n(); };
+      g.ui.open(keys);
+    }
   }
   draw(ui) {
     super.draw(ui);
@@ -760,9 +760,11 @@ class DeviceScreen extends MenuScreen {
       ui.drawItem && ui.drawItem(makeStack(k.icon, 1), Math.floor(k.x + k.w / 2 - 8), k.y + 12);
       Font.center(c, k.title, k.x + k.w / 2, k.y + 40, '#FFFFFF');
       Font.center(c, fitText(k.sub, k.w - 8), k.x + k.w / 2, k.y + 54, '#A0A0A0');
-      if (this.detected === k.id) Font.center(c, '检测到的设备', k.x + k.w / 2, k.y + k.h - 14, '#E8B830');
+      if (this.detected === k.id || k.id === 'auto') Font.center(c, k.id === 'auto' ? '推荐' : '检测结果', k.x + k.w / 2, k.y + k.h - 14, '#E8B830');
     }
-    Font.center(c, fitText(this.pick === 'pc' ? '选错了也没关系：用手指点屏幕会自动出现触控按钮' : '之后可以在 选项 → 控制 → 触屏操作 里改', ui.w - 8), ui.w / 2, ui.h - 46, '#808080');
+    const v = typeof Stage !== 'undefined' ? Stage.vp() : [innerWidth, innerHeight];
+    Font.center(c, fitText('屏幕 ' + v[0] + '×' + v[1] + ' · 自动适配 · ' + TouchDevice.name, ui.w - 8), ui.w / 2, ui.h - 59, '#B0D890');
+    Font.center(c, fitText('画质、帧率检测已完成；可自定义按键或保留现有设置。', ui.w - 8), ui.w / 2, ui.h - 46, '#A0A0A0');
   }
   onEsc() {
     const next = this.next;
@@ -771,7 +773,7 @@ class DeviceScreen extends MenuScreen {
   }
 }
 
-// 全部检测在当前设备上进行。
+// 统一首次设置：原有画质测试 → 帧率测试 → 屏幕/按键适配（既可手动编辑也可保留）。
 function performanceSetup(game, done) {
   return new QualityScreen(game, () => {
     game.ui.open(new FpsTestScreen(game, () => game.ui.open(new DeviceScreen(game, done))));

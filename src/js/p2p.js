@@ -1674,6 +1674,7 @@ class LocalGuest {
     if (g.p2pGuest === this) {
       g.p2pGuest = null;
       g.worldMeta = null;
+      g.applySettings();
       g.startTitle();
       g.ui.open(new ConfirmScreen(g, '离开了本地房间', why, '返回标题画面', () => g.ui.open(new TitleScreen(g))));
     }
@@ -1743,6 +1744,7 @@ class LocalGuest {
     this.keys = new Set(this.wkeys || []);
     for (const [k, be] of this.wbes || []) this.beSnap.set(k, beJson(be));
     g.p2pGuest = this;
+    g.applySettings();
     if (m.admin !== undefined) this.admin = !!m.admin;
     this.state = 'joined';
     await g.loadWorld(id);
@@ -1844,7 +1846,13 @@ class LocalGuest {
           }
           const list = this.eParts ? this.eParts.concat(m.list) : m.list;
           this.eParts = null;
-          this.onEntities(list);
+          // A complete E packet is a replace-all snapshot; when the phone stalls, keep only the newest
+          // one until a game tick instead of rebuilding every stale mirror in WebRTC callbacks.
+          if (g.mobileRoomLow()) this.pendingEntitySnapshot = list;
+          else {
+            this.pendingEntitySnapshot = null;
+            this.onEntities(list);
+          }
           break;
         }
       case 'env':
@@ -2146,6 +2154,11 @@ class LocalGuest {
     // (each part on its own: a throw in one skipped the rest of the tick - the dead mirrors stayed in the world, as
     // game.js's tick returns before its own clean-up for a guest)
     if (g.tickCount % 2 === 0) g.guard('p2p state', () => this.sendState());
+    if (this.pendingEntitySnapshot !== null && this.pendingEntitySnapshot !== undefined) {
+      const list = this.pendingEntitySnapshot;
+      this.pendingEntitySnapshot = null;
+      g.guard('p2p entities', () => this.onEntities(list));
+    }
     for (const e of g.entities) if (!e.dead) g.tickEntity(e);
     g.entities = g.entities.filter(e => !e.dead);
     g.guard('particles', () => g.particles.tick());
@@ -2232,6 +2245,7 @@ class LocalGuest {
     this.reqInfo.clear();
     if (this.pieces) this.pieces.clear();
     this.eParts = null;
+    this.pendingEntitySnapshot = null;
     this.outBlocks.length = 0;
     for (const [id, e] of this.mirrors) e.dead = true;
     this.mirrors.clear();
@@ -2483,6 +2497,7 @@ class P2PChunkIndex {
       G.leave();
       this.p2pGuest = null;
       this.worldMeta = null;
+      this.applySettings();
       this.startTitle();
       return;
     }

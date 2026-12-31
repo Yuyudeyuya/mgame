@@ -247,14 +247,14 @@ class TitleScreen extends MenuScreen {
       label: '退出游戏',
       onClick: () => quitGame(g)
     },
-    // (no 全屏 where the page can't go full screen: iPhones - see toggleFullscreen)
-    fsSupported() ? {
+    // iPhone cannot enter arbitrary-element fullscreen: keep an honest standalone-app help entry.
+    (fsSupported() || fsAppleMode()) ? {
       x: cx + 104,
       y: l + 84,
       w: 20,
       h: 20,
       icon: 'icon_accessibility',
-      tip: ['全屏'],
+      tip: [fsAppleMode() ? '全屏（主屏幕网页 App）' : '全屏'],
       onClick: () => toggleFullscreen()
     } : null].filter(Boolean);
   }
@@ -1130,7 +1130,9 @@ class OptionsListScreen extends MenuScreen {
     }), bt(() => '云：' + (s.clouds ? '高品质' : '关'), own(() => s.clouds = !s.clouds)), sl(() => '亮度：' + (s.gamma < 0.01 ? '昏暗' : s.gamma > 0.99 ? '明亮' : Math.round(s.gamma * 100) + '%'), s.gamma, v => s.gamma = v), bt(() => '界面尺寸：' + (s.guiScale || '自动'), () => {
       s.guiScale = (s.guiScale + 1) % 5;
       setTimeout(() => g.ui.resize(), 0);
-    }), fsSupported() ? bt(() => '全屏：' + onoff(!!fsElement()), () => toggleFullscreen()) : bt('全屏：不支持', () => {}, {
+    }), ...(g.mobileRoomDevice() ? [bt(() => 'iPhone联机流畅：' + onoff(s.iosRoomLow !== false), () => s.iosRoomLow = s.iosRoomLow === false, {
+      tip: ['加入本地房间时临时降低渲染距离和分辨率、关闭云及光影；退出房间恢复原设置']
+    })] : []), fsAppleMode() ? bt(() => '全屏：' + (fsStandalone() ? '主屏幕模式' : '主屏幕打开'), () => toggleFullscreen()) : fsSupported() ? bt(() => '全屏：' + onoff(!!fsElement()), () => toggleFullscreen()) : bt('全屏：不支持', () => {}, {
       enabled: false,
       tip: ['这个浏览器不支持网页全屏']
     }), bt(() => '视角摇晃：' + onoff(s.bobbing), () => s.bobbing = !s.bobbing), bt('平滑光照：开', () => {}, {
@@ -2028,6 +2030,34 @@ function quitGame(g) {
 const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement || null;
 // Not on an iPad either (IOS_WEBGL, 11-07): the webkit-prefixed call there since 11-06, and iPad sessions that went full
 // screen died 3x as often (33.7% vs 10.6% - the page killed and opened again); before, the call failed and none did
+function fsAppleMode() {
+  return typeof IOS_WEBGL !== 'undefined' && IOS_WEBGL;
+}
+function fsStandalone() {
+  return navigator.standalone === true || !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+}
+class ImmersiveHelpScreen extends MenuScreen {
+  constructor(g, parent) {
+    super(g, '主屏幕沉浸模式');
+    this.parent = parent;
+    this.titleY = 20;
+  }
+  layout() {
+    const u = this.game.ui;
+    this.widgets = [{ x: u.w / 2 - 100, y: u.h - 30, w: 200, h: 20, label: '返回', onClick: () => this.onEsc() }];
+  }
+  drawExtra(ui) {
+    const lines = fsStandalone() ? ['已从主屏幕作为网页 App 打开。', '系统状态栏和安全区域由 iOS 管理。', '横屏后即可继续游玩。'] : [
+      'iPhone / iPad 不支持本游戏的原生网页全屏。', '1. 用 Safari 打开当前网址。', '2. 点分享按钮，选择“添加到主屏幕”。', '3. 如有“作为网页 App 打开”，请开启。', '4. 回主屏幕，点 MC 图标再横屏。', '此方式隐藏浏览器工具栏，不是真正系统全屏。'
+    ];
+    const y = Math.max(39, Math.floor((ui.h - lines.length * 12) / 2));
+    lines.forEach((line, i) => Font.center(ui.ctx, fitText(line, ui.w - 12), ui.w / 2, y + i * 12, '#FFFFFF'));
+  }
+  onEsc() {
+    if (this.parent) this.game.ui.open(this.parent);
+    else this.game.ui.close();
+  }
+}
 function fsSupported() {
   var _document$fullscreenE;
   const de = document.documentElement;
@@ -2052,7 +2082,8 @@ function toggleFullscreen() {
     if (typeof game !== 'undefined' && game.ui) game.ui.message('这个浏览器不支持网页全屏', '#FFFF55');
   };
   if (!req || !fsSupported()) {
-    no();
+    if (fsAppleMode() && typeof game !== 'undefined' && game.ui) game.ui.open(new ImmersiveHelpScreen(game, game.ui.screen));
+    else no();
     return;
   }
   const lock = () => {

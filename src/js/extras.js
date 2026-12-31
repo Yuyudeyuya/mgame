@@ -1109,7 +1109,8 @@ class PhotoScreen extends MenuScreen {
     const g = typeof game !== 'undefined' && game,
       s = g && g.settings,
       P = g && g.pacer;
-    if (!g || !P || g.state !== 'play' || !s || s.autoQuality === false || !g.fps) {
+    if (!g || !P || g.state !== 'play' || !s || s.autoQuality === false || !g.fps || g.mobileRoomLow()) {
+      low = good = 0;
       last = performance.now();
       return;
     }

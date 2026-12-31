@@ -46,6 +46,7 @@
 })();
 </script>
 <meta name="theme-color" content="#211d18">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>MC</title>
 <style>
   html,body{height:100%;margin:0}
@@ -142,7 +143,7 @@
     try {
       setPhase('正在下载资源');
       // 可选分包清单（Cloudflare Pages 单文件 ≤25MB 时把 payload.bin 拆成多份）；没有清单就直接下 payload.bin
-      var partNames = ['payload.bin?v=mc1'];
+      var partNames = ['payload.bin?v=mc2'];
       try {
         var mr = await fetch('payload-parts.json?v=mc1', { cache: 'no-store' });
         if (mr.ok) {

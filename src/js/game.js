@@ -307,13 +307,27 @@ class Game {
       this.reportError(what, e, true);
     }
   }
+  // iPhone guests render their own world as well as the host's mirrors. Limit only the live session's
+  // render workload, without overwriting the player's saved graphics choices or increasing network traffic.
+  mobileRoomDevice() {
+    return !!(IOS_WEBGL && (/iPhone|iPod/.test(navigator.userAgent) ||
+      typeof TouchDevice !== 'undefined' && TouchDevice.kind === 'phone'));
+  }
+  mobileRoomLow() {
+    return !!(this.p2pGuest && this.mobileRoomDevice() && this.settings.iosRoomLow !== false);
+  }
+  roomRenderDist() {
+    return this.mobileRoomLow() ? Math.min(4, this.settings.renderDist) : this.settings.renderDist;
+  }
   applySettings() {
-    const s = this.settings;
-    this.renderer.renderDist = s.renderDist;
+    const s = this.settings, low = this.mobileRoomLow();
+    const rd = this.roomRenderDist();
+    if (this.renderer.renderDist !== rd && this.genQueue) this.genQueue.length = 0;
+    this.renderer.renderDist = rd;
     this.renderer.gamma = s.gamma;
-    this.renderer.showClouds = s.clouds;
+    this.renderer.showClouds = low ? false : s.clouds;
     Sound.setVolume(s.volume);
-    const rs = s.resScale * DynRes.scale;
+    const rs = low ? Math.min(0.60, s.resScale) * DynRes.scale : s.resScale * DynRes.scale;
     // (only the 3D canvas changes size: the interface's canvas was laid out again too, every dynamic-resolution step -
     // the HUD blinked)
     if (this.renderer.resScale !== rs) {
@@ -730,7 +744,7 @@ class Game {
     // finished: R 3 - then the view distance once it is up. 11-10: the whole view was made first, 260 chunks for 25, a
     // new world took 5.4 s on a phone-slow CPU)
     const w = this.world,
-      R = this.state === 'title' ? 6 : this.state === 'loading' ? Math.min(3, this.settings.renderDist) : this.settings.renderDist;
+      R = this.state === 'title' ? 6 : this.state === 'loading' ? Math.min(3, this.roomRenderDist()) : this.roomRenderDist();
     const center = this.state === 'title' ? this.titleCam : this.player.pos;
     const pcx = Math.floor(center[0]) >> 4,
       pcz = Math.floor(center[2]) >> 4;
@@ -1106,7 +1120,7 @@ class Game {
       // neighbours to be meshed and a new world stayed at「区块: 37」for good - players' feedback 2026-10-31)
       let ready = 0,
         need = 0;
-      const R = Math.max(0, Math.min(2, (this.settings.renderDist | 0) - 1));
+      const R = Math.max(0, Math.min(2, (this.roomRenderDist() | 0) - 1));
       for (let dx = -R; dx <= R; dx++) for (let dz = -R; dz <= R; dz++) {
         need++;
         const ch = this.world.getChunk(pcx + dx, pcz + dz);
@@ -1392,7 +1406,7 @@ class Game {
     const gap = now - (this.wdT || 0) > 3000;
     this.wdT = now;
     const missing = [],
-      R = this.state === 'title' ? 6 : this.settings.renderDist,
+      R = this.state === 'title' ? 6 : this.roomRenderDist(),
       R2 = (R + 1.5) * (R + 1.5);
     // (only chunks that are ever made: generation stops at R + 1.5 - at a view distance of 2 the 7 x 7's corners never
     // come, and they were reported, and asked for again, every 8 s for good)
@@ -4770,7 +4784,7 @@ class Game {
     // cave culling is off where the camera can see through walls (vanilla: spectator inside a block)
     r.noCull = this.state !== 'play' || !!SOLIDCUBE[this.world.getBlock(Math.floor(camPos[0]), Math.floor(camPos[1]), Math.floor(camPos[2]))];
     // shader pack: shadow map + HDR target (post chain runs at the end of the frame)
-    const fx = r.fx && r.fx.ok && this.settings.shaders > 0 && !!FX_CFG[this.settings.shaders];
+    const fx = !this.mobileRoomLow() && r.fx && r.fx.ok && this.settings.shaders > 0 && !!FX_CFG[this.settings.shaders];
     if (fx) {
       r.fx.level = this.settings.shaders;
       r.fx.begin(env, this);

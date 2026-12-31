@@ -123,35 +123,35 @@ const MCBackup = (() => {
     }
     return meta;
   }
-  async function exportFile(id){
-    const p=await make(id),blob=new Blob([p.bytes],{type:'application/octet-stream'}),url=URL.createObjectURL(blob),a=document.createElement('a');
-    a.href=url;a.download=(p.meta.name.replace(/[\\/:*?"<>|]/g,'_').slice(0,80)||'MC')+'-'+new Date().toISOString().slice(0,10)+'.mcbackup';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);return p;
-  }
-  return {make,decode,restore,exportFile,MAX_FILE};
+  function backupName(player,id,name){const clean=(s,n)=>String(s||'').replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').trim().slice(0,n)||'MC';return clean(player||'Player',16)+'__'+clean(id,48)+'__'+clean(name,40)+'__'+new Date().toISOString().slice(0,10)+'.mcbackup'}
+  function downloadFile(bytes,name){const blob=new Blob([bytes],{type:'application/octet-stream'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}
+  async function exportFile(id){const p=await make(id);const player=(typeof CloudV2!=='undefined'&&CloudV2.account?.name)||(typeof Account!=='undefined'&&Account.name)||'Player';const name=backupName(player,p.meta.id,p.meta.name);downloadFile(p.bytes,name);return {...p,filename:name}}
+  return {make,decode,restore,exportFile,backupName,downloadFile,MAX_FILE};
 })();
 const CloudV2 = (() => {
-  const MAX=8*1048576,INTERVAL=10*60*1000;let account=null,busy=false,sessionT=0;const queued=new Set();
+  const MAX=8*1048576,INTERVAL=10*60*1000;let account=null,busy=false,sessionT=0,serverInfo=null;const queued=new Set();
   const base=()=>gameServerUrl(window.NET_CONFIG?.rooms||window.NET_CONFIG?.p2p||'')+'/api/cloud/v2';
   async function request(route,opts={}){
     if(!gameServerUrl(window.NET_CONFIG?.rooms||window.NET_CONFIG?.p2p||''))throw new Error('云存档服务地址未配置');
-    const r=await fetch(base()+route,{credentials:'include',...opts});return r;
+    const r=await fetch(base()+route,{credentials:'include',cache:'no-store',...opts});return r;
   }
   async function json(route,opts={}){const r=await request(route,opts);const j=await r.json().catch(()=>({error:'云服务暂不可用'}));if(!r.ok){const e=new Error(j.error||'云存档请求失败');e.status=r.status;e.payload=j;throw e}return j}
   const body=x=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(x)});
-  async function available(){try{const j=await json('/health');return j.ok===true&&j.maxWorldBytes===MAX&&Number.isFinite(j.quota)}catch(e){return false}}
+  async function available(){try{const j=await json('/health');const ok=j.ok===true&&Number.isFinite(j.maxWorldBytes)&&Number.isFinite(j.quota);serverInfo=ok?j:null;return ok}catch(e){serverInfo=null;return false}}
   async function session(){sessionT=Date.now();try{account=await json('/auth/session')}catch(e){account=null}return account}
   async function login(name,password,invite,register){account=await json(register?'/auth/register':'/auth/login',body({name,password,invite}));return account}
   async function logout(){try{await json('/auth/logout',body({}))}finally{account=null}}
   async function list(){return json('/worlds')}
   async function sha256(bytes){const b=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));return Array.from(b,x=>x.toString(16).padStart(2,'0')).join('')}
-  async function save(id,auto=false,newCopy=false){
+  async function save(id,auto=false,newCopy=false,target=null){
     if(busy)throw new Error('已有云存档任务，请稍后');
     if(!account)throw new Error('请先登录云存档');busy=true;
     try{
       const pack=await MCBackup.make(id);
-      if(pack.bytes.length>MAX)throw new Error('单个云存档最多8 MiB，当前本地世界已保留；请导出完整备份');
+      const cap=serverInfo?.maxWorldBytes||MAX;if(pack.bytes.length>cap)throw new Error('单档超过 '+(cap/1048576)+' MiB 上限；本地世界已保留，请导出备份');
       const prior=!newCopy&&pack.meta.cloudV2?.account?.toLowerCase()===account.name.toLowerCase()?pack.meta.cloudV2:null;
-      const key=prior?.id||crypto.randomUUID().replace(/-/g,''),rev=prior?.rev||0,sha=await sha256(pack.bytes);
+      if(target&&(!/^[a-f0-9]{32}$/.test(target.id)||!Number.isSafeInteger(target.rev)||target.rev<1||target.deletedAt))throw new Error('请选择有效的云存档');
+      const key=target?.id||prior?.id||crypto.randomUUID().replace(/-/g,''),rev=target?.rev||prior?.rev||0,sha=await sha256(pack.bytes);
       const r=await json('/worlds/'+key,{method:'PUT',headers:{'Content-Type':'application/octet-stream','X-MC-Name':encodeURIComponent(pack.meta.name.slice(0,80)),'X-MC-Base':String(rev),'X-MC-Sha256':sha},body:pack.bytes});
       const link={id:key,rev:r.world.rev,account:account.name,auto:!!auto,at:Date.now(),played:pack.meta.lastPlayed};
       if(DB.backend==='idb')await DB.tx('worlds','readwrite',s=>{const q=s.get(id);q.onsuccess=()=>{if(q.result)s.put({...q.result,cloudV2:link})}});
@@ -172,6 +172,10 @@ const CloudV2 = (() => {
       return await MCBackup.restore(b,previous?'（旧云端版本）':'（云端恢复）',link);
     }finally{busy=false}
   }
+  async function setAuto(id,enabled){const m=await DB.getWorld(id),l=m?.cloudV2;if(!l||!account||l.account.toLowerCase()!==account.name.toLowerCase())throw new Error('先上传所选本地世界');const link={...l,auto:!!enabled};if(DB.backend==='idb')await DB.tx('worlds','readwrite',s=>{const q=s.get(id);q.onsuccess=()=>{if(q.result?.cloudV2?.id===l.id)s.put({...q.result,cloudV2:link})}});else await DB.putWorld({...m,cloudV2:link});if(typeof game!=='undefined'&&game.worldMeta?.id===id)game.worldMeta.cloudV2=link;}
+  async function disableLocalAuto(entry){for(const w of await DB.listWorlds()){if(w.cloudV2?.id===entry.id&&w.cloudV2?.account?.toLowerCase()===account?.name?.toLowerCase()&&w.cloudV2.auto)await setAuto(w.id,false)}}
+  async function mutate(entry,action){if(busy)throw new Error('已有云存档任务，请稍后');if(!account)throw new Error('请先登录云存档');busy=true;try{const j=await json('/worlds/'+entry.id+'/'+action,body({base:entry.rev,confirmId:entry.id}));if(action==='trash'||action==='purge')try{await disableLocalAuto(entry)}catch(e){}return j}finally{busy=false}}
+  async function download(entry,previous=false){if(busy||!account)throw new Error('云存档任务不可用');busy=true;try{const r=await request('/worlds/'+entry.id+(previous?'?previous=1':''));if(!r.ok)throw new Error('云备份下载失败');const b=new Uint8Array(await r.arrayBuffer());if(b.length>(serverInfo?.maxWorldBytes||MAX)||await sha256(b)!==r.headers.get('X-MC-Sha256'))throw new Error('云备份校验失败');const name=MCBackup.backupName(account.name,entry.id,entry.name);MCBackup.downloadFile(b,name);return name}finally{busy=false}}
   function schedule(id){
     if(busy||queued.has(id))return;queued.add(id);
     setTimeout(async()=>{
@@ -182,7 +186,7 @@ const CloudV2 = (() => {
         if(l.account.toLowerCase()!==account?.name?.toLowerCase())return;
         await save(id,true);
         if(typeof game!=='undefined')game.ui?.message('云存档已更新','#55FF55');
-      }catch(e){if(typeof game!=='undefined')game.ui?.message('云存档未更新：'+e.message+'（本地存档保留）','#FFAA55')}
+      }catch(e){if(e.status===409||e.status===404)try{await setAuto(id,false)}catch(x){}if(typeof game!=='undefined')game.ui?.message('云存档未更新：'+e.message+'（本地存档保留）','#FFAA55')}
       finally{queued.delete(id)}
     },1500);
   }
@@ -191,60 +195,88 @@ const CloudV2 = (() => {
     const id=this.worldMeta?.id;const out=await saveLocal.apply(this,args);
     if(id&&!this.p2pGuest&&!this.net&&/^w/.test(id))schedule(id);return out;
   };
-  return {available,session,login,logout,list,save,restore,get account(){return account},get busy(){return busy}};
+  return {available,session,login,logout,list,save,restore,mutate,setAuto,download,get info(){return serverInfo},get account(){return account},get busy(){return busy}};
 })();
 
-let mcBackupOverlay=null;
-function openMCBackupDialog(g,selected=null,onRefresh=()=>{}) {
-  if(mcBackupOverlay)return; if(g?.p2pGuest||g?.net){g.ui.message('请在标题或单人世界列表使用备份。','#FFFF55');return}
-  g.ui.hideInput();
-  const overlay=mcBackupOverlay=document.createElement('div');overlay.setAttribute('role','dialog');overlay.setAttribute('aria-modal','true');
-  overlay.style.cssText='position:fixed;inset:0;z-index:100000;display:grid;place-items:center;background:#000b;padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));box-sizing:border-box;font:16px system-ui,sans-serif;touch-action:auto;user-select:auto;-webkit-user-select:auto';
-  const pane=document.createElement('section');pane.style.cssText='width:min(100%,520px);max-height:90vh;max-height:90dvh;overflow:auto;background:#262923;color:#f2f2e8;border:2px solid #7d866e;padding:16px;box-sizing:border-box;touch-action:pan-y;user-select:text;-webkit-user-select:text';overlay.append(pane);
-  for (const event of ['keydown','keyup','pointerdown','pointerup','mousedown','mouseup','touchstart','touchmove','touchend','wheel']) overlay.addEventListener(event,e=>e.stopPropagation());
-  const item=(tag,text,parent=pane)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;parent.append(el);return el};
-  const br=parent=>parent.append(document.createElement('br'));
-  let controls=[],running=false;
-  const styleControl=el=>{el.style.cssText='min-height:34px;font:16px system-ui,sans-serif;margin:4px 4px 4px 0;padding:5px;max-width:100%;box-sizing:border-box;color:#111';controls.push(el);return el};
-  const button=(text,fn,parent=pane)=>{const b=styleControl(item('button',text,parent));b.type='button';b.onclick=fn;return b};
-  const input=(type,placeholder,value='',parent=pane)=>{const a=styleControl(item('input',undefined,parent));a.type=type;a.placeholder=placeholder;a.value=value;a.autocomplete=type==='password'?'current-password':'off';return a};
-  item('h2','MC 存档中心');const status=item('p','本机存档独立保存，云端同步和恢复不会覆盖原档。');status.style.color='#d2e9ad';
-  const show=s=>{status.textContent=s};
-  const close=()=>{if(running)return;overlay.remove();mcBackupOverlay=null;onRefresh()};button('关闭',close);
-  const task=async(fn)=>{if(running)return;running=true;controls.forEach(x=>x.disabled=true);try{await fn()}catch(e){show(e.message||String(e))}finally{running=false;controls.forEach(x=>x.disabled=false)}};
-  item('h3','本地备份');
-  const select=styleControl(item('select'));const fillLocal=async()=>{select.replaceChildren();const a=(await DB.listWorlds()).filter(w=>w.id.startsWith('w'));for(const w of a){const o=item('option',w.name,select);o.value=w.id;if(w.id===selected?.id)o.selected=true}if(!a.length)item('option','暂无本地世界',select).value='';};
-  button('导出网页版存档',()=>task(async()=>{if(!select.value)throw new Error('请选择本地世界');show('正在打包全部修改区块及玩家数据…');const p=await MCBackup.exportFile(select.value);show('已生成 .mcbackup，含 '+p.chunks+' 个已保存区块；模组需在另一设备另行安装。')}));
-  const file=styleControl(item('input'));file.type='file';file.accept='.mcbackup,application/octet-stream';button('导入为新世界',()=>task(async()=>{const f=file.files[0];if(!f)throw new Error('请选择 .mcbackup 文件');if(f.size>MCBackup.MAX_FILE)throw new Error('备份文件过大');const m=await MCBackup.restore(new Uint8Array(await f.arrayBuffer()));selected=m;await fillLocal();show('已恢复为新世界：'+m.name+'，没有覆盖原存档。')}));
-  item('p','原生备份包含三个维度、玩家、修改区块及模组清单，不包含密码或模组脚本。不是原版Java存档。');
-  item('h3','云存档（自己的服务器）');const authBox=item('div');const cloudBox=item('div');
-  const renderCloud=async()=>{
-    authBox.replaceChildren();cloudBox.replaceChildren();
-    if(!CloudV2.account){
-      const n=input('text','玩家名称',typeof Account!=='undefined'?Account.name:'',authBox);n.maxLength=16;
-      const pw=input('password','云存档密码（至少8字符）','',authBox);pw.maxLength=128;
-      const invite=input('password','首次注册邀请码','',authBox);invite.autocomplete='off';
-      button('登录',()=>task(async()=>{await CloudV2.login(n.value,pw.value,'',false);pw.value='';invite.value='';show('登录成功');await renderCloud()}),authBox);
-      button('首次注册',()=>task(async()=>{await CloudV2.login(n.value,pw.value,invite.value,true);pw.value='';invite.value='';show('注册成功');await renderCloud()}),authBox);
-      item('p','在另一设备使用相同名称与密码，即可取得该云账号下的存档。',authBox);
-      return;
-    }
-    item('p','已登录：'+CloudV2.account.name,authBox);button('退出登录',()=>task(async()=>{await CloudV2.logout();show('已退出，所有本地存档保留。');await renderCloud()}),authBox);
-    const auto=item('input',undefined,cloudBox);auto.type='checkbox';controls.push(auto);const label=item('label',' 首次上传后自动低频备份（约10分钟以上）',cloudBox);label.prepend(auto);br(cloudBox);
-    button('上传所选本地世界',()=>task(async()=>{if(!select.value)throw new Error('请选择世界');show('正在打包、校验并上传…');const r=await CloudV2.save(select.value,auto.checked);show('已保存云端版本 '+r.world.rev+'；本地档仍在。');await renderCloud()}),cloudBox);
-    button('另存为新的云副本',()=>task(async()=>{if(!select.value)throw new Error('请选择世界');const r=await CloudV2.save(select.value,false,true);show('已另存新的云副本，未覆盖旧副本。');await renderCloud()}),cloudBox);
-    try{const list=await CloudV2.list();item('p','使用 '+(list.used/1048576).toFixed(2)+' / '+(list.quota/1048576).toFixed(0)+' MiB；单档上限8 MiB，保留一个旧版本。',cloudBox);
-      for(const w of list.worlds){const row=item('div',w.name+' · v'+w.rev+' · '+(w.bytes/1048576).toFixed(2)+' MiB',cloudBox);button('恢复为新本地世界',()=>task(async()=>{const m=await CloudV2.restore(w,false);selected=m;await fillLocal();show('已恢复为 '+m.name+'，原世界保留。')}),row);if(w.previous)button('恢复上一个版本',()=>task(async()=>{const m=await CloudV2.restore(w,true);selected=m;await fillLocal();show('已恢复上个云版本为新世界。')}),row)}
-      if(!list.worlds.length)item('p','还没有云端存档，选择本地世界后上传即可。',cloudBox);
-    }catch(e){show('云存档列表暂不可用：'+e.message+'；本地导出不受影响')}
-  };
-  document.body.append(overlay);task(async()=>{await fillLocal();if(!await CloudV2.available()){item('p','云存档服务尚未启用。你仍可在上方导出或导入完整本地备份。',authBox);return}await CloudV2.session();await renderCloud()});
+
+const mcSize=n=>Number.isFinite(n)?(n/1048576).toFixed(n%1048576?2:0)+' MiB':'—';
+const mcDate=t=>Number.isFinite(Number(t))&&Number(t)>0?new Date(Number(t)).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}):'未知时间';
+const mcShort=id=>String(id||'').slice(0,8);
+function mcWidget(x,y,w,label,onClick,enabled=true){return {x,y,w,h:20,label,onClick,enabled}}
+class CloudManagerConfirmScreen extends MenuScreen{
+  constructor(g,parent,title,lines,yes,action){super(g,title);this.titleY=24;this.parent=parent;this.lines=lines;this.yes=yes;this.action=action}
+  layout(){const u=this.game.ui,c=u.w/2,w=Math.min(148,(u.w-16)/2);this.widgets=[mcWidget(c-w-3,u.h-44,w,this.yes,()=>{this.game.ui.open(this.parent);this.action()}),mcWidget(c+3,u.h-44,w,'取消',()=>this.onEsc())]}
+  drawExtra(u){let y=54;for(const line of this.lines){let left=String(line);while(left){let t=left;while(t.length&&Font.width(t)>u.w-18)t=t.slice(0,-1);if(!t)break;Font.center(u.ctx,t,u.w/2,y,'#E0E0E0');left=left.slice(t.length);y+=13}}}
+  onEsc(){this.game.ui.open(this.parent)}
 }
+class CloudManagerAuthScreen extends MenuScreen{
+  constructor(g,parent,reg=false){super(g,reg?'注册云存档账号':'登录云存档');this.parent=parent;this.reg=reg;this.titleY=12;this.player=CloudV2.account?.name||(typeof Account!=='undefined'&&Account.name)||'';this.password='';this.invite='';this.field=null;this.note='';this.running=false;this.fields=[]}
+  layout(){const u=this.game.ui,c=u.w/2,w=Math.min(242,u.w-28);this.fields=[{key:'player',label:'玩家 ID（3–16位英文、数字或下划线）',y:42,max:16},{key:'password',label:'自设云存档密码（至少8字符）',y:76,max:128,secret:true}];if(this.reg)this.fields.push({key:'invite',label:'首次注册邀请码',y:110,max:128,secret:true});for(const k of this.fields){k.x=c-w/2;k.w=w;k.h=20}const bw=Math.min(116,(u.w-24)/2);this.widgets=[mcWidget(c-bw-3,u.h-52,bw,this.reg?'注册':'登录',()=>this.submit(),!this.running),mcWidget(c+3,u.h-52,bw,this.reg?'已有账号':'首次注册',()=>this.switchMode(),!this.running),mcWidget(c-70,u.h-28,140,'返回',()=>this.onEsc(),!this.running)];if(this.field&&!this.running)this.focus(this.field)}
+  focus(key){const u=this.game.ui,r=this.fields.find(f=>f.key===key);if(!r||this.running)return;this.field=key;u.showInput(r.x+4,r.y+5,r.w-8,10,this[key],()=>this.submit(),{max:r.max,secret:!!r.secret,onInput:v=>{this[key]=key==='player'?v.replace(/[^A-Za-z0-9_]/g,'').slice(0,16):v},onEsc:()=>this.onEsc()})}
+  mouseDown(u,x,y,b){if(b===0){for(const f of this.fields)if(x>=f.x&&x<=f.x+f.w&&y>=f.y&&y<=f.y+f.h){this.focus(f.key);return}}super.mouseDown(u,x,y,b)}
+  drawExtra(u){const c=u.ctx;for(const f of this.fields){Font.draw(c,fitText(f.label,f.w),f.x,f.y-11,'#A0A0A0');u.nine(this.field===f.key?'text_field_hl':'text_field',f.x,f.y,f.w,f.h,1);if(this.field!==f.key){const v=f.secret?'*'.repeat(String(this[f.key]||'').length):String(this[f.key]||'');Font.draw(c,fitText(v,f.w-10),f.x+4,f.y+6,'#E0E0E0')}}if(this.note)Font.center(c,fitText(this.note,u.w-12),u.w/2,u.h-68,'#FF8080')}
+  async submit(){if(this.running)return;if(!/^[A-Za-z0-9_]{3,16}$/.test(this.player)||this.password.length<8||this.reg&&!this.invite){this.note='请填写有效的玩家ID、密码和首次邀请码';return}this.running=true;this.game.ui.hideInput();this.layout();try{await CloudV2.login(this.player,this.password,this.invite,this.reg);this.password='';this.invite='';this.game.ui.open(this.parent);this.parent.tab='cloud';this.parent.note='已登录 '+CloudV2.account.name;await this.parent.refresh()}catch(e){this.note=e.message;this.running=false;this.layout()}}
+  switchMode(){const n=new CloudManagerAuthScreen(this.game,this.parent,!this.reg);n.player=this.player;this.game.ui.open(n)}
+  close(){this.password='';this.invite=''}
+  onEsc(){if(this.running)return;this.game.ui.open(this.parent)}
+}
+class CloudWorldMoreScreen extends MenuScreen{
+  constructor(g,parent,entry,tab){super(g,'存档操作');this.parent=parent;this.entry=entry;this.tab=tab;this.titleY=12}
+  layout(){const u=this.game.ui,c=u.w/2,w=Math.min(210,u.w-22),p=this.parent,e=this.entry,t=this.tab;const actions=[];if(t==='local'){actions.push(['另存为新的云副本',()=>p.confirmCopy(e),!!CloudV2.account],['低频自动同步：'+(e.cloudV2?.auto?'开':'关'),()=>p.run(()=>CloudV2.setAuto(e.id,!e.cloudV2?.auto),'已更新此世界的自动备份设置'),!!CloudV2.account&&!!e.cloudV2]);}else if(t==='cloud'){actions.push(['下载云备份文件',()=>p.run(async()=>{p.note='已下载 '+await CloudV2.download(e)},null),true],['恢复上一个版本',()=>p.restoreWorld(e,false,true),!!e.previous]);}
+    actions.push(['复制完整'+(t==='local'?'本地':'云')+'ID',()=>p.run(async()=>{await navigator.clipboard.writeText(e.id)},'已复制完整ID'),true],['返回',()=>{},true]);let y=76;this.widgets=actions.map(([label,fn,enabled])=>{const a=mcWidget(c-w/2,y,w,label,()=>{this.game.ui.open(p);fn()},enabled);y+=24;return a})}
+  drawExtra(u){Font.center(u.ctx,fitText(this.entry.name,u.w-10),u.w/2,32,'#FFFFFF');const id=String(this.entry.id);Font.center(u.ctx,fitText(id,u.w-10),u.w/2,45,'#A0A0A0');if(this.tab==='cloud')Font.center(u.ctx,fitText('当前 '+mcSize(this.entry.bytes)+' · 上一个版本 '+mcSize(this.entry.previousBytes||0),u.w-10),u.w/2,58,'#A0A0A0')}
+  onEsc(){this.game.ui.open(this.parent)}
+}
+class CloudManagerScreen extends MenuScreen{
+  constructor(g,parent,selected=null,onRefresh=()=>{}){super(g,'世界存档管理');this.parent=parent;this.onRefresh=onRefresh;this.titleY=8;this.tab='local';this.local=[];this.localId=selected?.id||null;this.cloudId=null;this.trashId=null;this.data=null;this.icons={};this.scroll=0;this.busy=false;this.checked=false;this.cloudReady=false;this.note='正在读取本地存档…';this.refresh(true)}
+  async refresh(init=false){try{this.local=(await DB.listWorlds()).filter(w=>/^w/.test(w.id));if(!this.local.some(w=>w.id===this.localId))this.localId=this.local[0]?.id||null;if(init||!this.checked){this.cloudReady=await CloudV2.available();this.checked=true;if(this.cloudReady)await CloudV2.session()}this.data=this.cloudReady&&CloudV2.account?await CloudV2.list():null;if(this.data){if(!this.data.worlds.some(w=>w.id===this.cloudId))this.cloudId=this.data.worlds[0]?.id||null;if(!(this.data.trash||[]).some(w=>w.id===this.trashId))this.trashId=this.data.trash?.[0]?.id||null}if(init)this.note=this.cloudReady?'选择一个世界进行操作':'云服务不可用，本地存档不受影响'}catch(e){this.note=e.message||String(e)}if(this.game.ui.screen===this)this.layout()}
+  localSelected(){return this.local.find(w=>w.id===this.localId)}
+  rows(){return this.tab==='local'?this.local:this.tab==='cloud'?(this.data?.worlds||[]):(this.data?.trash||[])}
+  selected(){const id=this.tab==='local'?this.localId:this.tab==='cloud'?this.cloudId:this.trashId;return this.rows().find(w=>w.id===id)}
+  selectedId(id){if(this.tab==='local')this.localId=id;else if(this.tab==='cloud')this.cloudId=id;else this.trashId=id}
+  setTab(t){if(this.busy)return;this.tab=t;this.scroll=0;if(t!=='local'&&!CloudV2.account&&this.cloudReady){this.game.ui.open(new CloudManagerAuthScreen(this.game,this));return}this.layout();if(t!=='local')this.refresh()}
+  async run(fn,msg){if(this.busy)return;this.busy=true;this.layout();try{await fn();if(msg)this.note=msg;await this.refresh()}catch(e){this.note=e.message||String(e);await this.refresh()}finally{this.busy=false;if(this.game.ui.screen===this)this.layout()}}
+  confirm(title,lines,yes,action){if(this.busy)return;this.game.ui.open(new CloudManagerConfirmScreen(this.game,this,title,lines,yes,action))}
+  async openLocal(w){if(!w||this.game.state!=='title')return;this.game.ui.hideInput();await this.game.loadWorld(w.id)}
+  restoreWorld(w,open=false,old=false){return this.run(async()=>{this.note='正在验证并恢复…';const m=await CloudV2.restore(w,old);this.localId=m.id;this.tab='local';this.note='已恢复为新本地世界，原档保留';if(open)await this.openLocal(m)},null)}
+  exportLocal(w){return this.run(async()=>{this.note='正在打包备份…';const p=await MCBackup.exportFile(w.id);this.note='已导出 '+p.filename},null)}
+  upload(w,newCopy=false,target=null){if(!w||!CloudV2.account)return;return this.run(async()=>{this.note='正在打包并校验上传…';const auto=!newCopy&&w.cloudV2?.auto&&w.cloudV2.account?.toLowerCase()===CloudV2.account.name.toLowerCase();const r=await CloudV2.save(w.id,auto,newCopy,target);this.cloudId=r.world.id;this.note='已上传云端版本 '+r.world.rev+'，本地档保留'},null)}
+  confirmCopy(w){if(!CloudV2.account)return;this.confirm('创建新的云存档',['本地世界：'+w.name,'本地ID：'+mcShort(w.id),'新副本占用额外云容量，原云档保留。'],'创建副本',()=>this.upload(w,true))}
+  uploadSelected(w){const link=w?.cloudV2,own=link?.account?.toLowerCase()===CloudV2.account?.name?.toLowerCase();const target=own&&this.data?.worlds.find(x=>x.id===link.id);if(own&&!target){this.note='原云档不存在或在回收站；请使用更多→另存云副本';return}if(target&&target.rev!==link.rev){this.note='云端有新版；请在云存档选中目标后确认替换';return}this.upload(w)}
+  replace(w){const l=this.localSelected();if(!l||!w)return;this.confirm('确认替换此云存档',['来源：'+l.name+'（本地 '+mcShort(l.id)+'）','目标：'+w.name+'（云端 '+mcShort(w.id)+' · v'+w.rev+'）','将保留一个旧版本，原本地世界不删除。'],'确认替换',()=>this.upload(l,false,w))}
+  deleteLocal(w){this.confirm('确认删除本地世界',['世界：'+w.name,'本地ID：'+mcShort(w.id),'仅永久删除此浏览器的本地世界，不删除任何云档。','建议先导出或上传备份。'],'删除本地',()=>this.run(async()=>{if(this.game.state!=='title')throw new Error('请先退出当前世界');await DB.deleteWorld(w.id);this.localId=null},'已删除选定本地世界，云档未动'))}
+  trashWorld(w){this.confirm('移到云回收站',['世界：'+w.name,'云ID：'+mcShort(w.id)+' · v'+w.rev,'可恢复；仍占用云容量，本地世界不删除。'],'移到回收站',()=>this.run(async()=>{await CloudV2.mutate(w,'trash');this.cloudId=null},'已移到回收站，本地原档保留'))}
+  recoverTrash(w){this.confirm('恢复云存档',['世界：'+w.name,'云ID：'+mcShort(w.id),'恢复只影响云端列表，不覆盖本地。'],'恢复云档',()=>this.run(async()=>{const r=await CloudV2.mutate(w,'restore-trash');this.cloudId=r.world.id;this.tab='cloud'},'已恢复云存档'))}
+  purgeTrash(w){this.confirm('永久删除云存档？',['世界：'+w.name,'云ID：'+mcShort(w.id),'将清除当前版和上一版，共 '+mcSize(w.bytes+(w.previousBytes||0)),'不可恢复；不会删除本地存档。'],'永久删除',()=>this.run(async()=>{const r=await CloudV2.mutate(w,'purge');this.note='已释放 '+mcSize(r.freedBytes)+' 云容量；本地未动';this.trashId=null},null))}
+  importLocal(){const inp=document.createElement('input');inp.type='file';inp.accept='.mcbackup,application/octet-stream';inp.onchange=()=>{const file=inp.files?.[0];if(!file)return;this.run(async()=>{if(file.size>MCBackup.MAX_FILE)throw new Error('备份文件过大');const m=await MCBackup.restore(new Uint8Array(await file.arrayBuffer()));this.localId=m.id;this.tab='local'},'已导入新本地世界，未覆盖原档')};inp.click()}
+  accountMenu(){if(!this.cloudReady){this.note='云保存服务暂不可用';return}if(!CloudV2.account){this.game.ui.open(new CloudManagerAuthScreen(this.game,this));return}this.confirm('云存档账号',['当前玩家 ID：'+CloudV2.account.name,'全站账号上限 '+(this.data?.maxAccounts??'—')+' · 全站容量 '+mcSize(this.data?.maxTotalBytes),'退出登录不会删除本地及云端存档。'],'退出登录',()=>this.run(async()=>{await CloudV2.logout();this.data=null;this.tab='local'},'已退出，存档全部保留'))}
+  localState(w){const l=w.cloudV2;if(!l||l.account?.toLowerCase()!==CloudV2.account?.name?.toLowerCase())return ['仅本地','#AAAAAA'];const c=this.data?.worlds.find(x=>x.id===l.id);if(!c)return ['原云档不可用或在回收站','#FFAA55'];if(c.rev!==l.rev)return ['云端有更新，需确认替换','#FFAA55'];if(l.played!==undefined&&l.played!==w.lastPlayed)return ['本地已更新，待上传','#FFFF80'];return ['已云备份 v'+l.rev+(l.auto?' · 自动':'') ,'#80FF80']}
+  layout(){const u=this.game.ui,c=u.w/2,w=Math.min(316,u.w-8),x=Math.floor(c-w/2),tabs=['local','cloud','trash','account'],names=['本地世界','云存档','回收站',CloudV2.account?'账号 / 退出':'登录'];this.title=CloudV2.account?fitText('世界存档管理 · 玩家ID '+CloudV2.account.name,u.w-8):'世界存档管理';this.widgets=[];let tx=x;for(let i=0;i<tabs.length;i++){const tw=Math.floor((w-9)/4);this.widgets.push(mcWidget(tx,22,tw,this.tab===tabs[i]?'['+names[i]+']':names[i],()=>i===3?this.accountMenu():this.setTab(tabs[i]),!this.busy&&(i!==3||this.checked)));tx+=tw+3}
+    this.top=74;this.bottom=u.h-76;this.rowW=Math.min(300,u.w-12);this.rowX=Math.floor(c-this.rowW/2);const s=this.selected(),l=this.localSelected(),managed=this.data?.managementVersion>=1;const a=!!s&&!this.busy,cloud=!!CloudV2.account&&!this.busy&&!!this.data;const isLocal=this.tab==='local';const opts=isLocal?[
+      ['进入世界',()=>this.openLocal(s),a],['上传 / 更新',()=>this.uploadSelected(s),a&&cloud],['导出备份',()=>this.exportLocal(s),a],
+      ['删除本地',()=>this.deleteLocal(s),a],['导入',()=>this.importLocal(),!this.busy],['更多…',()=>this.game.ui.open(new CloudWorldMoreScreen(this.game,this,s,'local')),a],['返回',()=>this.back(),!this.busy]
+    ]:this.tab==='cloud'?[
+      ['恢复并打开',()=>this.restoreWorld(s,true),a&&cloud],['恢复副本',()=>this.restoreWorld(s,false),a&&cloud],['替换指定档',()=>this.replace(s),a&&cloud&&!!l],
+      ['移入回收站',()=>this.trashWorld(s),a&&cloud&&managed],['旧版本',()=>this.restoreWorld(s,false,true),a&&!!s?.previous],['更多…',()=>this.game.ui.open(new CloudWorldMoreScreen(this.game,this,s,'cloud')),a],['返回',()=>this.back(),!this.busy]
+    ]:[
+      ['恢复云档',()=>this.recoverTrash(s),a&&cloud&&managed&&!s?.purging],['永久删除',()=>this.purgeTrash(s),a&&cloud&&managed],['刷新',()=>this.refresh(),!this.busy],
+      ['返回',()=>this.back(),!this.busy]
+    ];
+    for(let i=0;i<opts.length;i++){const row=i<3?0:1,j=i<3?i:i-3,n=row===0?3:opts.length-3,bw=Math.floor((w-3*(n-1))/n);const [label,fn,en]=opts[i];this.widgets.push(mcWidget(x+j*(bw+3),row?u.h-26:u.h-50,bw,label,fn,en))}
+  }
+  drawExtra(u){const c=u.ctx,cx=u.w/2,d=this.data;const top=this.top,bottom=this.bottom;const clampText=(s,n=u.w-10)=>fitText(s,n);let line1='本地世界 '+this.local.length,line2=this.checked&&!this.cloudReady?'云服务暂不可用':!CloudV2.account?'请登录查看云存档':'正在读取云端…';if(d){line1='云存档 '+(d.worldCount??d.worlds.length)+' / '+(d.maxWorlds??'—')+' 个（回收站 '+(d.trashCount??(d.trash||[]).length)+'） · '+mcSize(d.used)+' / '+mcSize(d.quota);line2='单档≤'+mcSize(d.maxWorldBytes)+' · 保留 '+(d.previousLimit??'1')+' 个旧版本，计入容量'}Font.center(c,clampText(line1),cx,46,'#FFFFFF');Font.center(c,clampText(line2),cx,56,'#FFFFFF');const selectedLocal=this.localSelected();Font.center(c,clampText('所选本地：'+(selectedLocal?selectedLocal.name+' · '+mcShort(selectedLocal.id):'无')),cx,65,'#DDDDDD');
+    u.listBackground(top,bottom);const rows=this.rows(),selected=this.selected(),rowH=36,vis=Math.max(1,Math.floor((bottom-top-4)/rowH));this.scroll=clamp(this.scroll,0,Math.max(0,rows.length-vis));c.save();c.beginPath();c.rect(0,top,u.w,Math.max(0,bottom-top));c.clip();rows.slice(this.scroll,this.scroll+vis+1).forEach((w,i)=>{const yy=top+4+i*rowH,x=this.rowX+2;if(w.id===selected?.id){c.fillStyle='#FFFFFF';c.fillRect(x-2,yy-2,this.rowW,36);c.fillStyle='#000';c.fillRect(x-1,yy-1,this.rowW-2,34)}let icon=this.icons[w.id];if(w.icon&&!icon&&this.tab==='local'){icon=this.icons[w.id]=new Image();icon.src=w.icon}c.imageSmoothingEnabled=true;c.drawImage(icon?.complete&&icon.naturalWidth?icon:u.img.unknown_server,x,yy,32,32);c.imageSmoothingEnabled=false;Font.draw(c,clampText(w.name,this.rowW-39),x+35,yy+1,'#FFFFFF');const line=this.tab==='local'?'ID '+mcShort(w.id)+' · '+mcDate(w.lastPlayed):'云ID '+mcShort(w.id)+' · v'+w.rev+' · '+mcSize(w.bytes);Font.draw(c,clampText(line,this.rowW-39),x+35,yy+12,'#808080');const m=this.tab==='local'?this.localState(w):this.tab==='trash'?[w.purging?'待完成永久清理':'回收站 · '+mcDate(w.deletedAt),'#FFAA55']:[mcDate(w.updated)+(w.previous?' · 有旧版本':''),'#A0A0A0'];Font.draw(c,clampText(m[0],this.rowW-39),x+35,yy+22,m[1])});c.restore();if(!rows.length)Font.center(c,this.tab==='local'?'暂无本地世界':this.tab==='trash'?'回收站为空':CloudV2.account?'暂无云存档':'登录后查看云存档',cx,top+20,'#AAAAAA');if(rows.length>vis){const x=this.rowX+this.rowW+1,h=bottom-top,bh=clamp(Math.floor(h*h/(rows.length*rowH+4)),14,h-6),by=top+Math.floor((h-bh)*this.scroll/Math.max(1,rows.length-vis));u.nine('wscroller_bg',x,top,6,h,1);u.nine('wscroller',x,by,6,bh,1)}if(this.note)Font.center(c,clampText(this.note),cx,u.h-64,this.busy?'#FFFF80':'#A0A0A0')}
+  mouseDown(u,x,y,b){if(!this.busy&&b===0&&y>=this.top&&y<this.bottom&&x>=this.rowX&&x<this.rowX+this.rowW){const i=Math.floor((y-this.top-2)/36)+this.scroll,w=this.rows()[i];if(w){const same=this.selected()?.id===w.id,now=performance.now();this.selectedId(w.id);this.layout();Sound.init();Sound.click();if(same&&now-(this.lastClick||0)<300&&this.tab==='local')this.openLocal(w);this.lastClick=now;return}}super.mouseDown(u,x,y,b)}
+  wheel(u,dy){if(!this.busy){this.scroll+=Math.sign(dy);this.layout()}}
+  back(){if(this.busy)return;this.game.ui.open(this.parent||new TitleScreen(this.game));this.onRefresh()}
+  onEsc(){this.back()}
+}
+function openMCBackupDialog(g,selected=null,onRefresh=()=>{}){if(g?.state!=='title'||g?.p2pGuest||g?.net){g.ui.message('请先退出当前世界，再打开存档管理。','#FFFF55');return}g.ui.hideInput();g.ui.open(new CloudManagerScreen(g,g.ui.screen,selected,onRefresh))}
 (() => {
   const title=TitleScreen.prototype.layout;
   TitleScreen.prototype.layout=function(){title.call(this);const u=this.game.ui;this.widgets.push({x:Math.max(4,u.w-103),y:u.safe?u.safe().t+6:6,w:97,h:20,label:'云存档 / 备份',onClick:()=>openMCBackupDialog(this.game)})};
   const world=WorldListScreen.prototype.layout;
   WorldListScreen.prototype.layout=function(){world.call(this);if(this.hostMode)return;const u=this.game.ui,cx=u.w/2;this.widgets.push({x:cx+103,y:22,w:53,h:20,label:'存档备份',onClick:()=>openMCBackupDialog(this.game,this.shown()[this.sel],()=>{DB.listWorlds().then(w=>{this.worlds=w;this.layout()}).catch(()=>{})})})};
   const edit=EditWorldScreen.prototype.layout;
-  EditWorldScreen.prototype.layout=function(){edit.call(this);const b=this.widgets.find(x=>x.label==='进行备份');if(b){b.label='导出网页版存档';b.enabled=true;b.tip=['只读导出完整网页世界，不需要登录'];b.onClick=()=>openMCBackupDialog(this.game,this.world)}};
+  EditWorldScreen.prototype.layout=function(){edit.call(this);const b=this.widgets.find(x=>x.label==='进行备份');if(b){b.label='存档备份管理';b.enabled=true;b.tip=['打开原生存档管理界面'];b.onClick=()=>openMCBackupDialog(this.game,this.world)}};
 })();

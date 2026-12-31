@@ -690,8 +690,11 @@ class UI {
       y,
       w,
       h,
-      t0: performance.now()
+      t0: performance.now(),
+      secret: !!opts.secret
     };
+    el.type = opts.secret ? 'password' : 'text';
+    el.autocomplete = opts.secret ? 'off' : 'off';
     el.style.display = 'block';
     el.style.left = x * s + 'px';
     el.style.top = y * s + 'px';
@@ -723,6 +726,8 @@ class UI {
     if (!(this.lastTouch && performance.now() - this.lastTouch < 2000)) setTimeout(() => { try { el.focus(); } catch (e) {} }, 0);
   }
   hideInput() {
+    if (this.inputBox?.secret) { this.input.value = ''; this.input.oninput = null; }
+    this.input.type = 'text';
     this.input.style.display = 'none';
     this.input.onkeydown = null;
     this.input.blur();
@@ -735,7 +740,7 @@ class UI {
       el = this.input;
     if (!b || el.style.display === 'none') return;
     const c = this.ctx,
-      v = el.value,
+      v = b.secret ? '*'.repeat(el.value.length) : el.value,
       caret = (_el$selectionStart = el.selectionStart) !== null && _el$selectionStart !== void 0 ? _el$selectionStart : v.length;
     const ty = b.y + Math.floor((b.h - 8) / 2),
       maxW = b.w - 6;

@@ -4,6 +4,8 @@
 window.NET_CONFIG = {
   rooms: /* MC_BACKEND_URL */ '',
   p2p: '',
+  // The public game backend intentionally does not relay world data. Custom ?rooms servers may differ.
+  p2pDirectOnly: true,
   share: ''
 };
 

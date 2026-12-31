@@ -20,6 +20,29 @@ const p2pBase = () => {
   const own = q || window.NET_CONFIG?.p2p || window.NET_CONFIG?.roomsP2P;
   return own ? gameServerUrl(own) : RoomService.base();
 };
+// Only the configured public backend is direct-only; a custom ?rooms server keeps its own relay policy.
+const p2pDirectOnly = () => {
+  const cfg = window.NET_CONFIG;
+  const configured = gameServerUrl(cfg?.p2p || cfg?.rooms);
+  return !!(cfg?.p2pDirectOnly && configured && p2pBase() === configured);
+};
+const p2pDirectReason = why => `WebRTC 直连失败（${why}）。可尝试同一 Wi-Fi 或更换网络；本站不启用世界数据中转。`;
+const p2pValidPos = p => Array.isArray(p) && p.length >= 3 && p.slice(0, 3).every(Number.isFinite);
+// Only the freshest pose may move an avatar. Older reliable world snapshots still update its equipment/metadata.
+function p2pApplyPose(a, m, ticks) {
+  if (!p2pValidPos(m.pos)) return false;
+  if (Number.isSafeInteger(m.seq) && m.seq >= 0) {
+    if (a.p2pPoseSeq !== undefined && m.seq <= a.p2pPoseSeq) return false;
+    a.p2pPoseSeq = m.seq;
+  } else if (a.p2pPoseSeq !== undefined) return false;
+  a.netPos = m.pos.slice(0, 3);
+  a.lerpN = ticks;
+  if (Number.isFinite(m.yaw)) a.netYaw = a.netHead = m.yaw;
+  if (Number.isFinite(m.pitch)) a.netPitch = m.pitch;
+  if (m.sneak !== undefined) a.sneaking = !!m.sneak;
+  if (m.swim !== undefined) a.netSwim = !!m.swim;
+  return true;
+}
 const p2pUrl = () => {
   const base = p2pBase();
   if (!base) throw new Error('还没有配置游戏服务器');
@@ -198,6 +221,31 @@ class P2PLink {
       }
     };
   }
+  // A guest advertises motion-v1 over the existing ordered game channel before the host opens this channel.
+  // Never put blocks, inventories, chat or other durable events on this loss-tolerant path.
+  wireMotion(dc) {
+    if (!dc || dc.label !== 'motion-v1' || this.motion) { if (dc) dc.close(); return; }
+    this.motion = dc;
+    dc.onmessage = e => {
+      try {
+        if (typeof e.data !== 'string' || e.data.length > 4096) return;
+        const m = JSON.parse(e.data);
+        if (m && (m.t === 'mv' || m.t === 'pm')) this.onMsg(m);
+      } catch (err) {}
+    };
+    dc.onclose = () => { if (this.motion === dc) this.motion = null; };
+  }
+  openMotion() {
+    if (this.motion || !this.pc || this.pc.connectionState === 'closed') return;
+    try { this.wireMotion(this.pc.createDataChannel('motion-v1', { ordered: false, maxRetransmits: 0 })); } catch (e) {}
+  }
+  sendMotion(o) {
+    const dc = this.motion;
+    if (!dc || dc.readyState !== 'open' || dc.bufferedAmount > 4096) return false;
+    const data = JSON.stringify(o);
+    if (data.length > 4096) return false;
+    try { dc.send(data); return true; } catch (e) { return false; }
+  }
   async signal(d, sendSignal) {
     const pc = this.pc;
     if (d.sdp) {
@@ -244,6 +292,7 @@ class P2PLink {
     }
   }
   close() {
+    try { this.motion && this.motion.close(); } catch (e) {}
     try {
       this.dc && this.dc.close();
     } catch (e) {}
@@ -551,6 +600,7 @@ class LocalHost {
     this.code = code;
     this.peers = new Map();
     this.nextEnt = 1;
+    this.motionSeq = 0;
     this.blocks = [];
     this.recentBlocks = [];
     this.beSent = new Map();
@@ -642,7 +692,7 @@ class LocalHost {
         if (!p.discTimer) p.discTimer = setTimeout(() => {
           p.discTimer = null;
           if (p.link === pcLink && this.peers.get(id) === p) this.dropPeer(id, '连接中断');
-        }, 5000);
+        }, p2pDirectOnly() ? 15000 : 5000);
         return;
       }
       if (st === 'failed' || st === 'closed') {
@@ -672,6 +722,7 @@ class LocalHost {
   }
   // The guest could not open the WebRTC channel (symmetric NAT / UDP blocked): carry this guest over our signaling socket.
   switchRelay(id) {
+    if (p2pDirectOnly()) return;
     const p = this.peers.get(id);
     if (!p || (p.link && p.link.isRelay)) return;
     const old = p.link;
@@ -996,23 +1047,31 @@ class LocalHost {
           guestAdminCommand(this, p, String(m.text || ''));
           break;
         }
+      case 'motionCaps':
+        if (m.v === 1 && p.link instanceof P2PLink) p.link.openMotion();
+        break;
+      case 'mv':
+        {
+          if (!p.joined || m.dim !== (p.dim || g.dim) || !Number.isSafeInteger(m.seq) || m.seq < 0 || !p2pValidPos(m.pos)) return;
+          const a = this.avatarOf(p);
+          if (p2pApplyPose(a, m, 2)) {
+            p.state = { ...(p.state || {}), pos: a.netPos.slice(), yaw: a.netYaw, pitch: a.netPitch, dim: m.dim };
+            if ((p.dim || g.dim) !== g.dim) { a.pos = a.netPos.slice(); a.prev = a.pos.slice(); }
+          }
+          break;
+        }
       case 'state':
         {
-          p.state = m;
-          if (!p.joined || !Array.isArray(m.pos) || !m.pos.slice(0, 3).every(Number.isFinite)) return;
+          if (!p.joined || !p2pValidPos(m.pos)) return;
           if (m.dim && m.dim !== (p.dim || g.dim)) return;
           if (m.dim && !p.dim) p.dim = m.dim;
           const a = this.avatarOf(p);
-          a.netPos = m.pos.slice(0, 3);
-          if ((p.dim || g.dim) !== g.dim) {
-            // 不在房主当前维度：房主不 tick 这个替身，位置直接跟上客人发来的状态
-            a.pos = m.pos.slice(0, 3);
+          const fresh = p2pApplyPose(a, m, 2);
+          p.state = { ...m, pos: a.netPos.slice(), yaw: a.netYaw, pitch: a.netPitch };
+          if (fresh && (p.dim || g.dim) !== g.dim) {
+            a.pos = a.netPos.slice();
             a.prev = [...a.pos];
           }
-          a.lerpN = 2;
-          if (Number.isFinite(m.yaw)) a.netYaw = a.netHead = m.yaw;
-          a.netPitch = Number.isFinite(m.pitch) ? m.pitch : 0;
-          a.sneaking = !!m.sneak;
           if (m.swing) a.swingT = 6;
           a.heldId = p2pItem(m.held);
           a.hand = p2pStack(m.held, m.heldx);
@@ -1022,7 +1081,6 @@ class LocalHost {
           a.spectator = m.mode === 'spectator';
           a.deadGuest = !!m.dead;
           a.flying = !!m.flying;
-          a.netSwim = !!m.swim;
           if (m.look) a.look = p2pLook(m.look);
           break;
         }
@@ -1037,7 +1095,12 @@ class LocalHost {
             const w = g.world,
               k = ckey(m.cx, m.cz),
               ch = w.chunks.get(k);
-            if (ch && ch.modified) reply(encodeChunk(ch));else if (w.savedChunks && w.savedChunks.has(k)) reply(w.savedChunks.get(k));else DB.getChunk(w.savedStore, m.cx, m.cz).then(r => reply(r || (ch ? encodeChunk(ch) : null)), () => reply(null));
+            if (ch && ch.modified) reply(encodeChunk(ch));
+            else if (w.savedChunks && w.savedChunks.has(k)) reply(w.savedChunks.get(k));
+            // Vanilla gen2 terrain is reproduced from the same seed. Only skip a chunk when the host's complete
+            // saved index proves it has no stored edits; preserve imported/legacy worlds and actual saved chunks.
+            else if (w.gen2 && !g.worldMeta?.imported && w.savedIndex instanceof Set && !w.savedIndex.has(k)) reply(null);
+            else DB.getChunk(w.savedStore, m.cx, m.cz).then(r => reply(r || (ch ? encodeChunk(ch) : null)), () => reply(null));
           } else {
             this.ensureDim(dim).then(info => {
               const w = info.world,
@@ -1054,6 +1117,7 @@ class LocalHost {
                   reply(ch ? encodeChunk(ch) : null);
                 }
               }, () => reply(ch ? encodeChunk(ch) : null));
+              if (w.gen2 && !g.worldMeta?.imported && w.savedIndex instanceof Set && !w.savedIndex.has(k)) return reply(null);
               return reply(ch ? encodeChunk(ch) : null);
             }).catch(() => reply(null));
           }
@@ -1203,6 +1267,8 @@ class LocalHost {
       this.blocks.length = 0;
       return;
     }
+    this.motionSeq++;
+    for (const p of this.peers.values()) if (p.joined && p.link.motion?.readyState === 'open') this.sendMotion(p);
     if (this.blocks.length) {
       const list = this.blocks.splice(0);
       this.recentBlocks.push(...list);
@@ -1237,6 +1303,21 @@ class LocalHost {
       difficulty: g.difficulty
     });
   }
+  // Latest player poses go on the separate low-latency channel. E continues to carry complete membership and gear.
+  sendMotion(p) {
+    const g = this.g, dim = p.dim || g.dim, list = [];
+    const row = (id, pos, yaw, pitch, sneak, swim) => {
+      if (p2pValidPos(pos)) list.push([id, ...pos.slice(0, 3).map(v => +v.toFixed(2)), +(yaw || 0).toFixed(3), +(pitch || 0).toFixed(3), !!sneak, !!swim]);
+    };
+    if (dim === g.dim && g.player) { const a = g.player; row(-1, a.pos, a.yaw, a.pitch, a.sneaking, a.swimming); }
+    for (const q of this.peers.values()) {
+      if (q === p || !q.joined || (q.dim || g.dim) !== dim || !q.avatar || q.avatar.dead) continue;
+      const a = q.avatar;
+      if (!a.p2pId) a.p2pId = this.nextEnt++;
+      row(a.p2pId, a.netPos || a.pos, a.netYaw, a.netPitch, a.sneaking, a.netSwim);
+    }
+    p.link.sendMotion({ t: 'pm', dim, seq: this.motionSeq, list });
+  }
   // a snapshot in as many messages as the connection's message size needs (all but the last say more: 1; the guest
   // puts them together). One too large for it threw, and that guest got none
   sendSnapshot(p) {
@@ -1258,10 +1339,12 @@ class LocalHost {
     cut(s.list);
     parts.forEach((l, i) => p.link.send(i < parts.length - 1 ? {
       t: 'E',
+      dim: s.dim, seq: s.seq,
       list: l,
       more: 1
     } : {
       t: 'E',
+      dim: s.dim, seq: s.seq,
       list: l
     }));
   }
@@ -1290,6 +1373,7 @@ class LocalHost {
         sneak: !!e.sneaking,
         swing: e.swingT > 0,
         pitch: e.netPitch || 0,
+        seq: this.motionSeq,
         swim: !!e.netSwim
       }]);
     };
@@ -1361,6 +1445,7 @@ class LocalHost {
         sneak: !!hp.sneaking,
         swing: hp.swingT > 0,
         pitch: hp.pitch,
+        seq: this.motionSeq,
         swim: !!hp.swimming
       }]);
     } else {
@@ -1375,6 +1460,7 @@ class LocalHost {
     }
     return {
       t: 'E',
+      dim, seq: this.motionSeq,
       list: ents
     };
   }
@@ -1534,6 +1620,7 @@ class LocalGuest {
     this.lookDirty = true;
     this.lookSentPng = '';
     this.stateN = 0;
+    this.moveSeq = 0;
   }
   join() {
     return new Promise((res, rej) => {
@@ -1564,6 +1651,7 @@ class LocalGuest {
               this.relayTimer = null;
               clearTimeout(this.discTimer);
               this.discTimer = null;
+              pcLink.send({ t: 'motionCaps', v: 1 });
               return;
             }
             if (st === 'connected') {
@@ -1577,7 +1665,7 @@ class LocalGuest {
               if (!this.discTimer) this.discTimer = setTimeout(() => {
                 this.discTimer = null;
                 if (this.link === pcLink && this.state !== 'left') this.useRelay('连接中断');
-              }, 4000);
+              }, p2pDirectOnly() ? 12000 : 4000);
               return;
             }
             if (st === 'failed' || st === 'closed') {
@@ -1590,14 +1678,17 @@ class LocalGuest {
             data: d
           })));
           pc.ondatachannel = ev => {
-            if (this.link === pcLink) pcLink.wire(ev.channel);
+            if (this.link !== pcLink) return;
+            if (ev.channel.label === 'motion-v1') pcLink.wireMotion(ev.channel);
+            else if (ev.channel.label === 'game') pcLink.wire(ev.channel);
+            else ev.channel.close();
           };
           // P2P did not open in time (symmetric NAT / UDP blocked): automatically carry the session over the
           // signaling WebSocket on our server, so loading chunks never ends in "没连上房主"
           this.relayTimer = setTimeout(() => {
             this.relayTimer = null;
             if (!this.connOK && this.link === pcLink && this.state !== 'left') this.useRelay('连接超时');
-          }, 8000);
+          }, p2pDirectOnly() ? 25000 : 8000);
         } else if (m.t === 'signal') {
           if (this.link && this.link.signal) this.link.signal(m.data, d => ws.send(JSON.stringify({
             t: 'signal',
@@ -1606,8 +1697,7 @@ class LocalGuest {
         } else if (m.t === 'rly') {
           if (this.link && this.link.deliver) this.link.deliver(m);
         } else if (m.t === 'error') {
-          this.state = 'left';
-          rej(new Error(m.reason));
+          this.lost(m.reason || '联机连接失败');
         } else if (m.t === 'closed') this.lost('房主关闭了房间');
       };
       ws.onerror = () => {
@@ -1621,6 +1711,7 @@ class LocalGuest {
   // Fallback when WebRTC cannot connect: relay messages through /p2p (the host switches its side when it gets relay_req)
   useRelay(why) {
     if (this.state === 'left' || (this.link && this.link.isRelay)) return;
+    if (p2pDirectOnly()) { this.lost(p2pDirectReason(why)); return; }
     clearTimeout(this.relayTimer);
     this.relayTimer = null;
     clearTimeout(this.discTimer);
@@ -1837,15 +1928,27 @@ class LocalGuest {
           this.beSnap.set(m.k, beJson(g.blockEntities.get(m.k)));
         }
         break;
+      case 'pm':
+        {
+          if (m.dim !== g.dim || !Number.isSafeInteger(m.seq) || m.seq < 0 || !Array.isArray(m.list) || m.list.length > P2P_MAX) break;
+          for (const r of m.list) {
+            if (!Array.isArray(r) || r.length < 8) continue;
+            const e = this.mirrors.get(r[0]);
+            if (e && e.mirrorType === 'player' && !e.dead) p2pApplyPose(e, { pos: r.slice(1, 4), yaw: r[4], pitch: r[5], sneak: r[6], swim: r[7], seq: m.seq }, 2);
+          }
+          break;
+        }
       case 'E':
         {
-          if (!Array.isArray(m.list)) break;
+          if (!Array.isArray(m.list) || m.dim && m.dim !== g.dim) break;
+          if (Number.isSafeInteger(m.seq) && this.ePartSeq !== m.seq) { this.eParts = null; this.ePartSeq = m.seq; }
           if (m.more) {
             (this.eParts || (this.eParts = [])).push(...m.list);
             break;
           }
           const list = this.eParts ? this.eParts.concat(m.list) : m.list;
           this.eParts = null;
+          this.ePartSeq = null;
           // A complete E packet is a replace-all snapshot; when the phone stalls, keep only the newest
           // one until a game tick instead of rebuilding every stale mirror in WebRTC callbacks.
           if (g.mobileRoomLow()) this.pendingEntitySnapshot = list;
@@ -2048,9 +2151,8 @@ class LocalGuest {
         g.entities.push(e);
         this.mirrors.set(id, e);
       }
-      e.netPos = [x, y, z];
-      e.lerpN = 3;
-      e.netYaw = yaw;
+      if (type === 'player') p2pApplyPose(e, { pos: [x, y, z], yaw, pitch: d.pitch, sneak: d.sneak, swim: d.swim, seq: d.seq }, 3);
+      else { e.netPos = [x, y, z]; e.lerpN = 3; e.netYaw = yaw; }
       if (type === 'player') {
         e.name = String(d.name || '?').slice(0, 32);
         e.look = p2pLook(d.look);
@@ -2058,11 +2160,7 @@ class LocalGuest {
         e.hand = p2pStack(d.held, d.heldx);
         e.offhand = p2pStack(d.off, d.offx);
         e.armorItems = (Array.isArray(d.armor) ? d.armor : []).map((i, k) => p2pStack(i, Array.isArray(d.armx) ? d.armx[k] : null));
-        e.sneaking = d.sneak;
         if (d.swing && !(e.swingT > 0)) e.swingT = 6;
-        e.netPitch = d.pitch;
-        e.netHead = yaw;
-        e.netSwim = d.swim;
       } else if (d && type !== 'item' && type !== 'xp') {
         e.netHead = yaw + (d.h || 0);
         e.netPitch = d.p;
@@ -2088,6 +2186,12 @@ class LocalGuest {
       this.picks.delete(id);
     }
   }
+  // Latest local position can be dropped if obsolete, without delaying reliable inventory/block traffic.
+  sendMotion() {
+    const g = this.g, p = g.player, link = this.link;
+    if (!p || !link || typeof link.sendMotion !== 'function' || link.motion?.readyState !== 'open') return;
+    link.sendMotion({ t: 'mv', dim: g.dim, seq: ++this.moveSeq, pos: p.pos.map(v => +v.toFixed(2)), yaw: +p.yaw.toFixed(3), pitch: +p.pitch.toFixed(3), sneak: !!p.sneaking, swim: !!p.swimming });
+  }
   // this player, ten times a second
   sendState(final) {
     const g = this.g,
@@ -2112,6 +2216,7 @@ class LocalGuest {
     this.send({
       t: 'state',
       dim: g.dim,
+      seq: ++this.moveSeq,
       pos: p.pos.map(v => +v.toFixed(2)),
       yaw: +p.yaw.toFixed(3),
       pitch: +p.pitch.toFixed(3),
@@ -2153,6 +2258,7 @@ class LocalGuest {
       p = g.player;
     // (each part on its own: a throw in one skipped the rest of the tick - the dead mirrors stayed in the world, as
     // game.js's tick returns before its own clean-up for a guest)
+    g.guard('p2p motion', () => this.sendMotion());
     if (g.tickCount % 2 === 0) g.guard('p2p state', () => this.sendState());
     if (this.pendingEntitySnapshot !== null && this.pendingEntitySnapshot !== undefined) {
       const list = this.pendingEntitySnapshot;
@@ -2245,6 +2351,7 @@ class LocalGuest {
     this.reqInfo.clear();
     if (this.pieces) this.pieces.clear();
     this.eParts = null;
+    this.ePartSeq = null;
     this.pendingEntitySnapshot = null;
     this.outBlocks.length = 0;
     for (const [id, e] of this.mirrors) e.dead = true;
@@ -2339,8 +2446,9 @@ class P2PChunkIndex {
     return r;
   };
   World.prototype.setWaterlogged = function (x, y, z, v) {
+    const before = this.isWaterlogged(x, y, z);
     const r = swl.call(this, x, y, z, v);
-    relay(this, x, y, z);
+    if (before !== this.isWaterlogged(x, y, z)) relay(this, x, y, z);
     return r;
   };
   // a guest's dropped items land in the host's world (anyone may pick them up)
